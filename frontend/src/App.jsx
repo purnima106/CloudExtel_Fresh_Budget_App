@@ -1,8 +1,58 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState, useRef, useCallback } from 'react';
+import { useNavigate, useLocation } from 'react-router-dom';
 import { fetchHealth, saveLob, loadLobData, calculateRevenue, downloadOpexRatesTemplate as downloadOpexRatesTemplateApi, uploadOpexRates as uploadOpexRatesApi } from './api';
 import OpexItems from './OpexItems';
 
 const FISCAL_MONTHS = ["Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec","Jan","Feb","Mar"];
+
+// Defaults moved to module scope so they can be used safely before any hook/effect references.
+const DEFAULT_OPEX_ITEMS = [
+  'Rent',
+  'Electricity',
+  'People Cost',
+  'Network O&M',
+  'Warehouse Rental',
+  'Operational Others',
+  'Travelling & Sales Promotions',
+  'Freight Internal & other direct',
+  'Insurance',
+  'Passthrough Expense',
+  'Loss on Sale of Scrap',
+  'Software & IT'
+];
+
+const CAPEX_GROUPS = ['First Time Inventory','First Time Capex','Capex People','Replacement Inventory','Replacement Capex','ROW Deposit','Deposit Refund'];
+
+const DEFAULT_CAPEX_ITEMS = [
+  // First Time Inventory
+  { name: 'Battery, SMPS & Cabinet - First Time', group: 'First Time Inventory', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  { name: 'Pole - First Time', group: 'First Time Inventory', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  { name: 'Fiber - First Time', group: 'First Time Inventory', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  { name: 'Antenna - First Time', group: 'First Time Inventory', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  { name: 'Others - First Time', group: 'First Time Inventory', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  // First Time Capex
+  { name: 'Acquisition - First Time', group: 'First Time Capex', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  { name: 'IBD - First Time', group: 'First Time Capex', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  { name: 'MC & EB Permission - First Time', group: 'First Time Capex', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  { name: 'Other Services - First Time', group: 'First Time Capex', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  // Replacement Inventory
+  { name: 'Battery, SMPS & Cabinet - Replacement', group: 'Replacement Inventory', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  { name: 'Pole - Replacement', group: 'Replacement Inventory', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  { name: 'Fiber - Replacement', group: 'Replacement Inventory', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  { name: 'Antenna - Replacement', group: 'Replacement Inventory', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  { name: 'Others - Replacement', group: 'Replacement Inventory', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  // Replacement Capex
+  { name: 'Acquisition - Replacement', group: 'Replacement Capex', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  { name: 'IBD - Replacement', group: 'Replacement Capex', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  { name: 'MC & EB Permission - Replacement', group: 'Replacement Capex', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  { name: 'Other Services - Replacement', group: 'Replacement Capex', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  // Capex People
+  { name: 'Capex People', group: 'Capex People', type: 'people', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  // ROW Deposit
+  { name: 'ROW Deposit', group: 'ROW Deposit', type: 'deposit_refund', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
+  // Deposit Refund
+  { name: 'Deposit Refund', group: 'Deposit Refund', type: 'deposit_refund', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: true }
+];
 
 function derivePriorYears(fy) {
   // Expect format FY24-25
@@ -13,15 +63,24 @@ function derivePriorYears(fy) {
   return [fmt(py1Start), fmt(py2Start)];
 }
 
-function VolumeDesignFlow() {
+function VolumeDesignFlow({ scrollToFreshVolumes, registerFreshNav }) {
+  const location = useLocation();
+  const navigate = useNavigate();
+const prevPathnameRef = useRef(location.pathname);
+  const TOTAL_LOB = 'Total';
   // Step control (simplified: 1=select FY, 2=after combos generation proceed to exit, 3=exit vols, 4=monthly)
   const [step, setStep] = useState(1); // we will keep editing of dimensions always visible after FY locked
-  const [fiscalYearInput, setFiscalYearInput] = useState('FY25-26');
+  const [fiscalYearInput, setFiscalYearInput] = useState(() => localStorage.getItem('currentFiscalYear') || 'FY25-26');
   const [fiscalYear, setFiscalYear] = useState(null);
   const [priorYears, setPriorYears] = useState([]);
+  const freshVolumesRef = useRef(null);
   // LOB selection (Option A: only FTTH implemented; others Coming Soon)
-  const LOBS = ['FTTH','Small Cell','SDU','Dark Fiber','OHFC','Active','Co Build'];
-  const [lob, setLob] = useState('');
+  const LOBS = [TOTAL_LOB,'FTTH','Small Cell','SDU','Dark Fiber','OHFC','Active','Co Build'];
+  // Load LOB from localStorage on mount, or use empty string
+  const [lob, setLob] = useState(() => {
+    const saved = localStorage.getItem('currentLob');
+    return saved || '';
+  });
 
   // Dimension data (editable anytime after FY set)
   const [customers, setCustomers] = useState(['Airtel']);
@@ -44,6 +103,52 @@ function VolumeDesignFlow() {
 
   const initMonths = Object.fromEntries(FISCAL_MONTHS.map(m=>[m,0]));
 
+  // --- Modeling state ---
+  // NOTE: These must be declared before any `useEffect/useMemo` that references them
+  // to avoid "Cannot access <var> before initialization" (JS temporal dead zone).
+  const [volumeResult,setVolumeResult]=useState(null); // result of volume aggregation
+  const [revenueResult,setRevenueResult]=useState(null); // result of revenue calculation
+  const [loading,setLoading]=useState(false);
+  const [error,setError]=useState(null);
+  const [success,setSuccess]=useState(null);
+
+  // Rates state
+  const [rates, setRates] = useState({}); // key -> {recurring_rate, one_time_rate}
+  const [formulaRecurring, setFormulaRecurring] = useState('volume * recurring_rate');
+  // Leave formulaOneTime empty by default so backend uses its built-in spread logic
+  const [formulaOneTime, setFormulaOneTime] = useState('');
+  const [baseExitYear, setBaseExitYear] = useState('');
+  // Removed global freshOffsetMonths; now per-combination fresh_offset_months
+  const [includeFresh, setIncludeFresh] = useState(true); // Option B: ON means include fresh volumes
+  const [useUploadExisting, setUseUploadExisting] = useState(false);
+  const [uploadInfo, setUploadInfo] = useState(null);
+
+  // Opex
+  const [opexItems, setOpexItems] = useState(DEFAULT_OPEX_ITEMS.map(name => ({ name })));
+  const [newOpexName, setNewOpexName] = useState('');
+  const [opexRates, setOpexRates] = useState({}); // key -> { itemName: {existing_rate, fresh_rate} }
+  // Existing Opex overrides (global per item, replaces existing portion only)
+  const [useUploadOpexExisting, setUseUploadOpexExisting] = useState(false);
+  const [existingOpexOverrides, setExistingOpexOverrides] = useState({}); // item -> {month:value}
+  const [opexUploadInfo, setOpexUploadInfo] = useState(null);
+
+  // P&L percentage assumptions
+  const [provisionPct, setProvisionPct] = useState(0); // % of Gross Revenue
+  const [customerPenaltyPct, setCustomerPenaltyPct] = useState(0); // % of Net Revenue (cost)
+  const [vendorPenaltyPct, setVendorPenaltyPct] = useState(0); // % of Net Revenue (refund / benefit)
+
+  // CAPEX state
+  const [capexItems, setCapexItems] = useState(DEFAULT_CAPEX_ITEMS);
+  const [newCapexName, setNewCapexName] = useState('');
+  const [newCapexGroup, setNewCapexGroup] = useState('First Time Capex');
+  const [capexRates, setCapexRates] = useState({}); // key -> { itemName: {existing_rate, fresh_rate} }
+  const [existingCapexOverrides, setExistingCapexOverrides] = useState({}); // placeholder for future upload
+
+  // --- Total LOB aggregation state (P&L + Cashflow) ---
+  const [totalAgg, setTotalAgg] = useState(null); // { pnl, cashflow, includedLobs, skippedLobs }
+  const [totalAggLoading, setTotalAggLoading] = useState(false);
+  const [totalAggError, setTotalAggError] = useState(null);
+
   // Keep the Combination column pinned while component columns scroll horizontally
   const stickyComboHeaderStyle = { position:'sticky', left:0, zIndex:3, background:'#f5f7fb', whiteSpace:'nowrap' };
   const stickyComboCellStyle = { position:'sticky', left:0, zIndex:2, background:'#fff', whiteSpace:'nowrap' };
@@ -53,12 +158,453 @@ function VolumeDesignFlow() {
     const num = Number(val) / 1000000;
     return num.toFixed(2);
   };
+
+  const isTotalLob = lob === TOTAL_LOB;
+
+  // Navigate to Fresh Volumes with background save to preserve current state
+  const openFreshVolumes = useCallback(() => {
+    if (lob) {
+      localStorage.setItem('currentLob', lob);
+    }
+    navigate('/fresh-volumes');
+    if (lob && (combos.length > 0 || fiscalYear)) {
+      (async () => {
+        try {
+          let existingData = null;
+          try {
+            existingData = await loadLobData(lob);
+          } catch (err) {
+            console.warn('Could not load existing data before navigation:', err);
+          }
+          const snapshot = {
+            ...(existingData || {}),
+            fiscal_year: fiscalYear || undefined,
+            lob,
+            combos: combos.length > 0 ? combos : (existingData?.combos || []),
+            rates: Object.keys(rates).length > 0 ? rates : (existingData?.rates || {}),
+            formula_recurring: formulaRecurring || existingData?.formula_recurring,
+            formula_one_time: formulaOneTime || existingData?.formula_one_time,
+            include_fresh: includeFresh,
+            opex_items: opexItems.length > 0 ? opexItems : (existingData?.opex_items || []),
+            opex_rates: Object.keys(opexRates).length > 0 ? opexRates : (existingData?.opex_rates || {}),
+            capex_items: capexItems.length > 0 ? capexItems : (existingData?.capex_items || []),
+            capex_rates: Object.keys(capexRates).length > 0 ? capexRates : (existingData?.capex_rates || {}),
+          };
+          await saveLob(lob, snapshot);
+          console.log('State saved before navigating to Fresh Volumes');
+        } catch (err) {
+          console.error('Failed to save state before navigation:', err);
+        }
+      })();
+    }
+  }, [lob, combos, fiscalYear, rates, formulaRecurring, formulaOneTime, includeFresh, opexItems, opexRates, capexItems, capexRates, navigate]);
+
+  // Register navigation handler so header button can reuse it
+  useEffect(() => {
+    if (registerFreshNav) {
+      registerFreshNav(openFreshVolumes);
+    }
+  }, [registerFreshNav, openFreshVolumes]);
+
+  const sumMonthMaps = (months, acc, add) => {
+    months.forEach(m => { acc[m] = (acc[m] || 0) + (add?.[m] || 0); });
+    return acc;
+  };
+
+  const mergeNamedMonthlyItems = (months, items) => {
+    // items: [{name, monthly:{Apr:..}, total:?}] -> merged by name
+    const map = new Map();
+    (items || []).forEach(it => {
+      if (!it || !it.name) return;
+      const cur = map.get(it.name) || { name: it.name, monthly: {}, total: 0 };
+      months.forEach(m => { cur.monthly[m] = (cur.monthly[m] || 0) + (it.monthly?.[m] || 0); });
+      cur.total = (cur.total || 0) + (it.total || 0);
+      map.set(it.name, cur);
+    });
+    return Array.from(map.values());
+  };
+
+  const normalizeRevenueResponse = (rev) => {
+    const months = FISCAL_MONTHS;
+    const emptyMonthMap = months.reduce((acc,m)=> { acc[m] = 0; return acc; }, {});
+    const getFirst = (aliases, fallback) => {
+      for (const a of aliases) {
+        if (rev && rev[a]) return rev[a];
+      }
+      return fallback;
+    };
+    const sumRows = (field) => {
+      if (!rev?.rows) return null;
+      return months.reduce((acc,m)=>{
+        acc[m] = rev.rows.reduce((s,r)=> s + (r[field]?.[m] || 0), 0);
+        return acc;
+      }, {});
+    };
+
+    const normalized = { ...(rev || {}) };
+    // Revenue totals
+    normalized.monthly_totals = getFirst(
+      ['monthly_totals','monthly_revenue_totals','monthly_total_revenue'],
+      sumRows('monthly_revenue') || emptyMonthMap
+    );
+    normalized.monthly_one_time_totals = getFirst(
+      ['monthly_one_time_totals','monthly_one_time_revenue_totals','monthly_one_time_revenue'],
+      sumRows('monthly_one_time_revenue') || emptyMonthMap
+    );
+    normalized.monthly_recurring_totals = getFirst(
+      ['monthly_recurring_totals','monthly_recurring_revenue_totals','monthly_recurring_revenue'],
+      sumRows('monthly_recurring_revenue') || emptyMonthMap
+    );
+    // Opex
+    normalized.opex_items = getFirst(['opex_items'], []);
+    normalized.monthly_opex_totals = getFirst(['monthly_opex_totals'], emptyMonthMap);
+    normalized.total_opex = normalized.total_opex || rev?.total_opex || 0;
+
+    // Cashflow inflows
+    normalized.monthly_cash_recurring_inflow = getFirst(
+      ['monthly_cash_recurring_inflow','monthly_recurring_cash_inflow','monthly_cash_recurring'],
+      emptyMonthMap
+    );
+    normalized.monthly_cash_one_time_inflow = getFirst(
+      ['monthly_cash_one_time_inflow','monthly_one_time_cash_inflow','monthly_cash_one_time'],
+      emptyMonthMap
+    );
+    normalized.monthly_cash_passthrough_inflow = getFirst(
+      ['monthly_cash_passthrough_inflow','monthly_passthrough_cash_inflow','monthly_cash_passthrough'],
+      emptyMonthMap
+    );
+    normalized.monthly_cash_gross_inflow = getFirst(
+      ['monthly_cash_gross_inflow','monthly_cash_total_inflow','monthly_cash_inflow_totals'],
+      emptyMonthMap
+    );
+    // Cashflow outflows
+    normalized.monthly_cash_outflow_items = getFirst(['monthly_cash_outflow_items'], []);
+    normalized.monthly_cash_outflow_totals = getFirst(['monthly_cash_outflow_totals'], emptyMonthMap);
+
+    return normalized;
+  };
+
+  const computePnLCashflowLineItems = (revRaw, pct) => {
+    const rev = normalizeRevenueResponse(revRaw);
+    const months = FISCAL_MONTHS;
+    const provision = Number(pct?.provisionPct || 0);
+    const custPen = Number(pct?.customerPenaltyPct || 0);
+    const vendPen = Number(pct?.vendorPenaltyPct || 0);
+
+    // ---- P&L computed (₹) ----
+    const oneTime = rev?.monthly_one_time_totals || {};
+    const recurring = rev?.monthly_recurring_totals || {};
+    const passthrough = {}; // placeholder zeros unless backend returns it later
+    const opexItemsRes = mergeNamedMonthlyItems(months, rev?.opex_items || []);
+    const directOpexTotals = {};
+    months.forEach(m=> { directOpexTotals[m] = opexItemsRes.reduce((a,it)=> a + (it.monthly?.[m] || 0), 0); });
+    const gross = {}; const provDD = {}; const net = {}; const operMargin = {};
+    const customerPenalty = {}; const vendorPenalty = {}; const totalPenalty = {}; const operMarginAfterPenalty = {};
+    months.forEach(m => {
+      gross[m] = (oneTime[m]||0) + (recurring[m]||0) + (passthrough[m]||0);
+      const baseGross = Math.max(gross[m], 0);
+      provDD[m] = baseGross * (provision / 100);
+      net[m] = gross[m] - provDD[m];
+      operMargin[m] = net[m] - (directOpexTotals[m] || 0);
+      const baseNet = net[m] > 0 ? net[m] : 0;
+      customerPenalty[m] = baseNet * (custPen / 100);
+      vendorPenalty[m] = baseNet * (vendPen / 100);
+      totalPenalty[m] = customerPenalty[m] + vendorPenalty[m];
+      operMarginAfterPenalty[m] = operMargin[m] - totalPenalty[m];
+    });
+
+    // ---- Cashflow computed (Millions) ----
+    const cashRec = rev?.monthly_cash_recurring_inflow || {};
+    const cashOne = rev?.monthly_cash_one_time_inflow || {};
+    const cashPass = rev?.monthly_cash_passthrough_inflow || {};
+    const cashGross = rev?.monthly_cash_gross_inflow || {};
+
+    const plGrossRaw = rev?.monthly_totals || {}; // ₹
+    const plGrossMillions = {}; months.forEach(m => { plGrossMillions[m] = (plGrossRaw[m] || 0) / 1_000_000; });
+    const cfProv = {}; const cfNetInflow = {};
+    months.forEach(m => {
+      const base = Math.max(plGrossMillions[m] || 0, 0);
+      cfProv[m] = base * (provision / 100);
+      cfNetInflow[m] = (cashGross[m] || 0) - cfProv[m];
+    });
+
+    const itemOutList = mergeNamedMonthlyItems(months, rev?.monthly_cash_outflow_items || []);
+    const outflowTotals = rev?.monthly_cash_outflow_totals || {};
+    const cfNetOperating = {}; const cfPenBase = {}; const cfCustPen = {}; const cfVendPen = {}; const cfTotPen = {}; const cfNetPost = {};
+    months.forEach(m => {
+      cfNetOperating[m] = (cfNetInflow[m] || 0) - (outflowTotals[m] || 0);
+      cfPenBase[m] = Math.max((plGrossMillions[m] || 0) - (cfProv[m] || 0), 0);
+      cfCustPen[m] = cfPenBase[m] * (custPen / 100);
+      cfVendPen[m] = cfPenBase[m] * (vendPen / 100);
+      cfTotPen[m] = cfCustPen[m] + cfVendPen[m];
+      cfNetPost[m] = cfNetOperating[m] - cfTotPen[m];
+    });
+
+    return {
+      pnl: {
+        oneTime,
+        recurring,
+        gross,
+        provDD,
+        net,
+        opexItems: opexItemsRes,
+        directOpexTotals,
+        operMargin,
+        customerPenalty,
+        vendorPenalty,
+        totalPenalty,
+        operMarginAfterPenalty
+      },
+      cashflow: {
+        cashOne,
+        cashRec,
+        cashPass,
+        cashGross,
+        cfProv,
+        cfNetInflow,
+        outflowItems: itemOutList,
+        outflowTotals,
+        cfNetOperating,
+        cfCustPen,
+        cfVendPen,
+        cfTotPen,
+        cfNetPost
+      }
+    };
+  };
+
+  const getSnapshotForLob = async (lobName) => {
+    try {
+      const loaded = await loadLobData(lobName);
+      if (loaded) return loaded;
+    } catch (_) {}
+    try {
+      const raw = localStorage.getItem(`lobDraft:${lobName}`);
+      if (!raw) return null;
+      return JSON.parse(raw);
+    } catch (_) {
+      return null;
+    }
+  };
+
+  const buildRevenueRequestFromSnapshot = (lobName, snapshot) => {
+    const months = FISCAL_MONTHS;
+    const fy = fiscalYear;
+    const combosSnap = snapshot?.combos || [];
+    const included = combosSnap.filter(c => c?.included !== false);
+
+    const volumePayload = included.map(c=> ({
+      dimensions: c.dimensions,
+      volumes: c.volumes || {},
+      exit_volumes: c.exit_volumes || {},
+      existing_revenue: c.existing_revenue || {},
+      existing_cashflow: c.existing_cashflow || {},
+      included: true,
+      fresh_offset_months: Number(c.fresh_offset_months) || 0,
+      recurring_offset_months: Number(c.recurring_offset_months) || 0,
+      one_time_offset_months: Number(c.one_time_offset_months) || 0,
+      cashflow_offset_months: Number(c.cashflow_offset_months) || 0,
+      cashflow_recurring_offset_months: c.cashflow_recurring_offset_months === null || c.cashflow_recurring_offset_months === undefined ? null : Number(c.cashflow_recurring_offset_months) || 0,
+      cashflow_one_time_offset_months: c.cashflow_one_time_offset_months === null || c.cashflow_one_time_offset_months === undefined ? null : Number(c.cashflow_one_time_offset_months) || 0,
+      capex_cashflow_offset_months: Number(c.capex_cashflow_offset_months) || 0
+    }));
+
+    const ratesMap = snapshot?.rates || {};
+    const ratePayload = included.map(c=> {
+      const key = Object.values(c.dimensions || {}).join('|');
+      const r = ratesMap[key] || {recurring_rate:0, one_time_rate:0, existing_recurring_rate:0, existing_one_time_rate:0};
+      return { dimensions: c.dimensions, recurring_rate: r.recurring_rate||0, one_time_rate: r.one_time_rate||0, existing_recurring_rate: r.existing_recurring_rate||0, existing_one_time_rate: r.existing_one_time_rate||0, one_time_month: null };
+    });
+
+    const opexItemsToSend = snapshot?.opex_items || DEFAULT_OPEX_ITEMS.map(name => ({ name }));
+    const opexRatesMap = snapshot?.opex_rates || {};
+    const opexRatesPayload = [];
+    included.forEach(c => {
+      const key = Object.values(c.dimensions || {}).join('|');
+      const itemMap = opexRatesMap[key] || {};
+      (opexItemsToSend || []).forEach(it => {
+        const rset = itemMap[it.name] || {existing_rate:0, fresh_rate:0};
+        opexRatesPayload.push({ dimensions: c.dimensions, item: it.name, existing_rate: rset.existing_rate||0, fresh_rate: rset.fresh_rate||0 });
+      });
+    });
+
+    const capexItemsToSend = snapshot?.capex_items || DEFAULT_CAPEX_ITEMS;
+    const capexRatesMap = snapshot?.capex_rates || {};
+    const capexRatesPayload = [];
+    included.forEach(c => {
+      const key = Object.values(c.dimensions || {}).join('|');
+      const itemMap = capexRatesMap[key] || {};
+      (capexItemsToSend || []).forEach(it => {
+        const rset = itemMap[it.name] || {existing_rate:0, fresh_rate:0};
+        capexRatesPayload.push({ dimensions: c.dimensions, item: it.name, existing_rate: rset.existing_rate||0, fresh_rate: rset.fresh_rate||0 });
+      });
+    });
+
+    const existingOpexOverridesObj = snapshot?.existing_opex_overrides || {};
+    const existingCapexOverridesObj = snapshot?.existing_capex_overrides || {};
+    const existingOpexOverridesArr = Object.entries(existingOpexOverridesObj).map(([item, monthsObj])=> ({ item, fiscal_year: fy, months: monthsObj }));
+    const existingCapexOverridesArr = Object.entries(existingCapexOverridesObj).map(([item, monthsObj])=> ({ item, fiscal_year: fy, months: monthsObj }));
+
+    const body = {
+      fiscal_year: fy,
+      volumes: volumePayload,
+      rates: ratePayload,
+      formula_recurring: snapshot?.formula_recurring || null,
+      formula_one_time: snapshot?.formula_one_time || null,
+      base_exit_year: snapshot?.base_exit_year || null,
+      include_fresh_volumes: typeof snapshot?.include_fresh !== 'undefined' ? snapshot.include_fresh : true,
+      opex_items: opexItemsToSend,
+      opex_rates: opexRatesPayload,
+      capex_items: capexItemsToSend,
+      capex_rates: capexRatesPayload
+    };
+    if (existingOpexOverridesArr.length) body.existing_opex_overrides = existingOpexOverridesArr;
+    if (existingCapexOverridesArr.length) body.existing_capex_overrides = existingCapexOverridesArr;
+
+    const pct = {
+      provisionPct: snapshot?.provision_pct ?? snapshot?.provisionPct ?? 0,
+      customerPenaltyPct: snapshot?.customer_penalty_pct ?? snapshot?.customerPenaltyPct ?? 0,
+      vendorPenaltyPct: snapshot?.vendor_penalty_pct ?? snapshot?.vendorPenaltyPct ?? 0
+    };
+
+    return { lobName, body, pct, months };
+  };
+
+  const recalcTotalAgg = async () => {
+    if (!fiscalYear) {
+      setTotalAggError('Please select/lock a Fiscal Year first.');
+      return;
+    }
+    setTotalAggLoading(true);
+    setTotalAggError(null);
+    setTotalAgg(null);
+    try {
+      const baseLobs = LOBS.filter(l => l !== TOTAL_LOB);
+      const includedLobs = [];
+      const skippedLobs = [];
+
+      // Initialize accumulator
+      const accPnl = {
+        oneTime: {}, recurring: {}, gross: {}, provDD: {}, net: {},
+        opexByName: new Map(), directOpexTotals: {}, operMargin: {},
+        customerPenalty: {}, vendorPenalty: {}, totalPenalty: {}, operMarginAfterPenalty: {}
+      };
+      const accCf = {
+        cashOne: {}, cashRec: {}, cashPass: {}, cashGross: {}, cfProv: {}, cfNetInflow: {},
+        outflowByName: new Map(), outflowTotals: {}, cfNetOperating: {}, cfCustPen: {}, cfVendPen: {}, cfTotPen: {}, cfNetPost: {}
+      };
+      const months = FISCAL_MONTHS;
+
+      for (const lobName of baseLobs) {
+        const snap = await getSnapshotForLob(lobName);
+        if (!snap || !(snap.combos && snap.combos.length > 0)) {
+          skippedLobs.push({ lob: lobName, reason: 'No saved combinations for this LOB' });
+          continue;
+        }
+        try {
+          const req = buildRevenueRequestFromSnapshot(lobName, snap);
+          const rev = await calculateRevenue(lobName, req.body);
+          const computed = computePnLCashflowLineItems(rev, req.pct);
+          includedLobs.push(lobName);
+
+          // Sum P&L maps
+          sumMonthMaps(months, accPnl.oneTime, computed.pnl.oneTime);
+          sumMonthMaps(months, accPnl.recurring, computed.pnl.recurring);
+          sumMonthMaps(months, accPnl.gross, computed.pnl.gross);
+          sumMonthMaps(months, accPnl.provDD, computed.pnl.provDD);
+          sumMonthMaps(months, accPnl.net, computed.pnl.net);
+          sumMonthMaps(months, accPnl.directOpexTotals, computed.pnl.directOpexTotals);
+          sumMonthMaps(months, accPnl.operMargin, computed.pnl.operMargin);
+          sumMonthMaps(months, accPnl.customerPenalty, computed.pnl.customerPenalty);
+          sumMonthMaps(months, accPnl.vendorPenalty, computed.pnl.vendorPenalty);
+          sumMonthMaps(months, accPnl.totalPenalty, computed.pnl.totalPenalty);
+          sumMonthMaps(months, accPnl.operMarginAfterPenalty, computed.pnl.operMarginAfterPenalty);
+
+          // Merge Opex items by name
+          (computed.pnl.opexItems || []).forEach(it => {
+            const cur = accPnl.opexByName.get(it.name) || { name: it.name, monthly: {}, total: 0 };
+            sumMonthMaps(months, cur.monthly, it.monthly || {});
+            cur.total = (cur.total || 0) + (it.total || 0);
+            accPnl.opexByName.set(it.name, cur);
+          });
+
+          // Sum cashflow maps (these are in Millions already)
+          sumMonthMaps(months, accCf.cashOne, computed.cashflow.cashOne);
+          sumMonthMaps(months, accCf.cashRec, computed.cashflow.cashRec);
+          sumMonthMaps(months, accCf.cashPass, computed.cashflow.cashPass);
+          sumMonthMaps(months, accCf.cashGross, computed.cashflow.cashGross);
+          sumMonthMaps(months, accCf.cfProv, computed.cashflow.cfProv);
+          sumMonthMaps(months, accCf.cfNetInflow, computed.cashflow.cfNetInflow);
+          sumMonthMaps(months, accCf.outflowTotals, computed.cashflow.outflowTotals);
+          sumMonthMaps(months, accCf.cfNetOperating, computed.cashflow.cfNetOperating);
+          sumMonthMaps(months, accCf.cfCustPen, computed.cashflow.cfCustPen);
+          sumMonthMaps(months, accCf.cfVendPen, computed.cashflow.cfVendPen);
+          sumMonthMaps(months, accCf.cfTotPen, computed.cashflow.cfTotPen);
+          sumMonthMaps(months, accCf.cfNetPost, computed.cashflow.cfNetPost);
+
+          // Merge outflow items by name
+          (computed.cashflow.outflowItems || []).forEach(it => {
+            const cur = accCf.outflowByName.get(it.name) || { name: it.name, monthly: {}, total: 0 };
+            sumMonthMaps(months, cur.monthly, it.monthly || {});
+            cur.total = (cur.total || 0) + (it.total || 0);
+            accCf.outflowByName.set(it.name, cur);
+          });
+        } catch (e) {
+          skippedLobs.push({ lob: lobName, reason: e?.message || String(e) });
+        }
+      }
+
+      const pnlOpexItems = Array.from(accPnl.opexByName.values());
+      const cfOutflowItems = Array.from(accCf.outflowByName.values());
+
+      setTotalAgg({
+        fiscalYear,
+        months,
+        includedLobs,
+        skippedLobs,
+        pnl: {
+          oneTime: accPnl.oneTime,
+          recurring: accPnl.recurring,
+          gross: accPnl.gross,
+          provDD: accPnl.provDD,
+          net: accPnl.net,
+          opexItems: pnlOpexItems,
+          directOpexTotals: accPnl.directOpexTotals,
+          operMargin: accPnl.operMargin,
+          customerPenalty: accPnl.customerPenalty,
+          vendorPenalty: accPnl.vendorPenalty,
+          totalPenalty: accPnl.totalPenalty,
+          operMarginAfterPenalty: accPnl.operMarginAfterPenalty
+        },
+        cashflow: {
+          cashOne: accCf.cashOne,
+          cashRec: accCf.cashRec,
+          cashPass: accCf.cashPass,
+          cashGross: accCf.cashGross,
+          cfProv: accCf.cfProv,
+          cfNetInflow: accCf.cfNetInflow,
+          outflowItems: cfOutflowItems,
+          outflowTotals: accCf.outflowTotals,
+          cfNetOperating: accCf.cfNetOperating,
+          cfCustPen: accCf.cfCustPen,
+          cfVendPen: accCf.cfVendPen,
+          cfTotPen: accCf.cfTotPen,
+          cfNetPost: accCf.cfNetPost
+        }
+      });
+    } catch (e) {
+      setTotalAggError(e?.message || String(e));
+    } finally {
+      setTotalAggLoading(false);
+    }
+  };
   
   const lockFiscalYear = () => {
     const fy = fiscalYearInput.trim();
     if(!/^FY\d{2}-\d{2}$/.test(fy)) return;
     setFiscalYear(fy);
     setPriorYears(derivePriorYears(fy));
+    localStorage.setItem('currentFiscalYear', fy);
     setStep(2); // move to LOB selection
   };
 
@@ -158,6 +704,17 @@ function VolumeDesignFlow() {
   // Reset current modeling state and set new LOB
   resetModelState();
     setLob(newLob);
+    if (newLob) localStorage.setItem('currentLob', newLob);
+    else localStorage.removeItem('currentLob');
+
+    // Special view: TOTAL (aggregated across all LOBs)
+    if (newLob === TOTAL_LOB) {
+      setStep(3);
+      setRevenueResult(null);
+      setVolumeResult(null);
+      await recalcTotalAgg();
+      return;
+    }
 
     // If there's a saved snapshot for the newly selected LOB, load and restore it
     if(newLob){
@@ -190,6 +747,259 @@ function VolumeDesignFlow() {
       setStep(2);
     }
   };
+
+  // Persist draft snapshot to localStorage for the current LOB (so navigation/refresh doesn't lose edits)
+  useEffect(() => {
+    if (!lob || lob === TOTAL_LOB) return;
+    const key = `lobDraft:${lob}`;
+    const snapshot = {
+      fiscal_year: fiscalYear,
+      prior_years: priorYears,
+      lob,
+      combos,
+      rates,
+      formula_recurring: formulaRecurring,
+      formula_one_time: formulaOneTime,
+      base_exit_year: baseExitYear,
+      include_fresh: includeFresh,
+      opex_items: opexItems,
+      opex_rates: opexRates,
+      capex_items: capexItems,
+      capex_rates: capexRates,
+      existing_opex_overrides: existingOpexOverrides,
+      existing_capex_overrides: existingCapexOverrides,
+      provision_pct: provisionPct,
+      customer_penalty_pct: customerPenaltyPct,
+      vendor_penalty_pct: vendorPenaltyPct
+    };
+    const t = setTimeout(() => {
+      try {
+        localStorage.setItem(key, JSON.stringify(snapshot));
+      } catch (_) {
+        // ignore quota errors
+      }
+    }, 250);
+    return () => clearTimeout(t);
+  }, [
+    lob,
+    fiscalYear,
+    JSON.stringify(priorYears),
+    JSON.stringify(combos),
+    JSON.stringify(rates),
+    formulaRecurring,
+    formulaOneTime,
+    baseExitYear,
+    includeFresh,
+    JSON.stringify(opexItems),
+    JSON.stringify(opexRates),
+    JSON.stringify(capexItems),
+    JSON.stringify(capexRates),
+    JSON.stringify(existingOpexOverrides),
+    JSON.stringify(existingCapexOverrides),
+    provisionPct,
+    customerPenaltyPct,
+    vendorPenaltyPct
+  ]);
+
+  // On initial mount (or when `lob` is preset from localStorage), try to restore state:
+  // backend snapshot first; if backend fails, fall back to localStorage draft.
+  useEffect(() => {
+    if (!lob || lob === TOTAL_LOB) return;
+    // If we already have combos or FY set, assume we already restored.
+    if (fiscalYear || combos.length > 0) return;
+
+    const restoreFromDraft = () => {
+      try {
+        const raw = localStorage.getItem(`lobDraft:${lob}`);
+        if (!raw) return false;
+        const draft = JSON.parse(raw);
+        if (draft?.fiscal_year) {
+          setFiscalYear(draft.fiscal_year);
+          setPriorYears(derivePriorYears(draft.fiscal_year));
+          setStep(3);
+        }
+        if (draft?.combos) setCombos(draft.combos);
+        if (draft?.rates) setRates(draft.rates);
+        if (draft?.formula_recurring) setFormulaRecurring(draft.formula_recurring);
+        if (draft?.formula_one_time) setFormulaOneTime(draft.formula_one_time);
+        if (typeof draft?.include_fresh !== 'undefined') setIncludeFresh(draft.include_fresh);
+        if (draft?.opex_items) setOpexItems(draft.opex_items);
+        if (draft?.opex_rates) setOpexRates(draft.opex_rates);
+        if (draft?.capex_items) setCapexItems(draft.capex_items);
+        if (draft?.capex_rates) setCapexRates(draft.capex_rates);
+        if (draft?.existing_opex_overrides) setExistingOpexOverrides(draft.existing_opex_overrides);
+        if (draft?.existing_capex_overrides) setExistingCapexOverrides(draft.existing_capex_overrides);
+        if (typeof draft?.provision_pct !== 'undefined') setProvisionPct(draft.provision_pct);
+        if (typeof draft?.customer_penalty_pct !== 'undefined') setCustomerPenaltyPct(draft.customer_penalty_pct);
+        if (typeof draft?.vendor_penalty_pct !== 'undefined') setVendorPenaltyPct(draft.vendor_penalty_pct);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    };
+
+    (async () => {
+      try {
+        const loaded = await loadLobData(lob);
+        if (loaded) {
+          if (loaded.fiscal_year) {
+            setFiscalYear(loaded.fiscal_year);
+            setPriorYears(derivePriorYears(loaded.fiscal_year));
+          }
+          if (loaded.combos) setCombos(loaded.combos);
+          if (loaded.rates) setRates(loaded.rates);
+          if (loaded.formula_recurring) setFormulaRecurring(loaded.formula_recurring);
+          if (loaded.formula_one_time) setFormulaOneTime(loaded.formula_one_time);
+          if (typeof loaded.include_fresh !== 'undefined') setIncludeFresh(loaded.include_fresh);
+          if (loaded.opex_items) setOpexItems(loaded.opex_items);
+          if (loaded.opex_rates) setOpexRates(loaded.opex_rates);
+          if (loaded.capex_items) setCapexItems(loaded.capex_items);
+          if (loaded.capex_rates) setCapexRates(loaded.capex_rates);
+          if (loaded.existing_opex_overrides) setExistingOpexOverrides(loaded.existing_opex_overrides);
+          if (loaded.existing_capex_overrides) setExistingCapexOverrides(loaded.existing_capex_overrides);
+          if (typeof loaded.provision_pct !== 'undefined') setProvisionPct(loaded.provision_pct);
+          if (typeof loaded.customer_penalty_pct !== 'undefined') setCustomerPenaltyPct(loaded.customer_penalty_pct);
+          if (typeof loaded.vendor_penalty_pct !== 'undefined') setVendorPenaltyPct(loaded.vendor_penalty_pct);
+          setStep(3);
+          return;
+        }
+      } catch (_) {
+        // ignore; fallback to draft
+      }
+      restoreFromDraft();
+    })();
+  }, [lob]);
+
+  // Reload LOB data when returning from Fresh Volumes page
+  useEffect(() => {
+    const currentPath = location.pathname;
+    const prevPath = prevPathnameRef.current;
+    
+    // Only reload if we just navigated FROM /fresh-volumes TO /
+    const justReturnedFromFreshVolumes = prevPath === '/fresh-volumes' && currentPath === '/';
+    
+    if (justReturnedFromFreshVolumes) {
+      const reloadCurrentLob = async () => {
+        // Always get LOB from localStorage first (most reliable source)
+        const savedLob = localStorage.getItem('currentLob');
+        
+        if (savedLob) {
+          console.log('Restoring LOB after returning from Fresh Volumes:', savedLob);
+          
+          // IMMEDIATELY restore LOB and step - don't wait for data load
+          // This ensures the LOB is always visible even if data load fails
+          setLob(savedLob);
+          // Always set step to 3 if we have a LOB (user was working on it)
+          setStep(3);
+          
+          // Then try to load the latest data
+          try {
+            const loaded = await loadLobData(savedLob);
+            console.log('Loaded LOB data:', loaded ? 'Success' : 'Empty');
+            
+          if (loaded) {
+            // restore fields defensively, preserving current state where appropriate
+            if (loaded.fiscal_year) { 
+              setFiscalYear(loaded.fiscal_year); 
+              setPriorYears(derivePriorYears(loaded.fiscal_year)); 
+                setFiscalYearInput(loaded.fiscal_year);
+              }
+              if (loaded.combos && loaded.combos.length > 0) {
+                setCombos(loaded.combos);
+                console.log('Restored combos:', loaded.combos.length);
+              }
+              if (loaded.rates && Object.keys(loaded.rates).length > 0) {
+                setRates(loaded.rates);
+                console.log('Restored rates:', Object.keys(loaded.rates).length);
+              }
+            if (loaded.formula_recurring) setFormulaRecurring(loaded.formula_recurring);
+            if (loaded.formula_one_time) setFormulaOneTime(loaded.formula_one_time);
+            if (typeof loaded.include_fresh !== 'undefined') setIncludeFresh(loaded.include_fresh);
+              if (loaded.opex_items && loaded.opex_items.length > 0) setOpexItems(loaded.opex_items);
+              if (loaded.opex_rates && Object.keys(loaded.opex_rates).length > 0) setOpexRates(loaded.opex_rates);
+              if (loaded.capex_items && loaded.capex_items.length > 0) setCapexItems(loaded.capex_items);
+              if (loaded.capex_rates && Object.keys(loaded.capex_rates).length > 0) setCapexRates(loaded.capex_rates);
+            if (loaded.existing_opex_overrides) setExistingOpexOverrides(loaded.existing_opex_overrides);
+            if (loaded.existing_capex_overrides) setExistingCapexOverrides(loaded.existing_capex_overrides);
+            if (typeof loaded.provision_pct !== 'undefined') setProvisionPct(loaded.provision_pct);
+            if (typeof loaded.customer_penalty_pct !== 'undefined') setCustomerPenaltyPct(loaded.customer_penalty_pct);
+            if (typeof loaded.vendor_penalty_pct !== 'undefined') setVendorPenaltyPct(loaded.vendor_penalty_pct);
+              // Ensure step is 3 to show the rates section (which contains Calculate Revenue button)
+            setStep(3);
+            // Clear revenueResult to force recalculation with new data
+            setRevenueResult(null);
+            } else {
+              console.warn('No data found for LOB:', savedLob);
+          }
+            // If no data found, that's OK - user might be starting fresh
+            // LOB and step are already set above
+        } catch (err) {
+          console.error('Failed to reload LOB data:', err);
+            // On error, LOB and step are already set above, so user can continue working
+          }
+        } else {
+          console.warn('No saved LOB found in localStorage');
+        }
+      };
+      
+      // Small delay to ensure navigation is complete and save operations finish
+      const timeoutId = setTimeout(reloadCurrentLob, 300);
+      return () => clearTimeout(timeoutId);
+    }
+    
+    // Update the ref for next time
+    prevPathnameRef.current = currentPath;
+  }, [location.pathname]);
+  
+  // Load LOB from localStorage on mount if not already set
+  // This only runs on initial mount, not when returning from other pages
+  useEffect(() => {
+    // Only load if we're on the main page and LOB is not set
+    if (location.pathname === '/' && !lob) {
+      const saved = localStorage.getItem('currentLob');
+      if (saved) {
+        const loadSavedLob = async () => {
+          try {
+            const loaded = await loadLobData(saved);
+            if (loaded) {
+              setLob(saved);
+              if (loaded.fiscal_year) { 
+                setFiscalYear(loaded.fiscal_year); 
+                setPriorYears(derivePriorYears(loaded.fiscal_year)); 
+                setFiscalYearInput(loaded.fiscal_year);
+              }
+              if (loaded.combos) setCombos(loaded.combos);
+              if (loaded.rates) setRates(loaded.rates);
+              if (loaded.formula_recurring) setFormulaRecurring(loaded.formula_recurring);
+              if (loaded.formula_one_time) setFormulaOneTime(loaded.formula_one_time);
+              if (typeof loaded.include_fresh !== 'undefined') setIncludeFresh(loaded.include_fresh);
+              if (loaded.opex_items) setOpexItems(loaded.opex_items);
+              if (loaded.opex_rates) setOpexRates(loaded.opex_rates);
+              if (loaded.capex_items) setCapexItems(loaded.capex_items);
+              if (loaded.capex_rates) setCapexRates(loaded.capex_rates);
+              if (loaded.existing_opex_overrides) setExistingOpexOverrides(loaded.existing_opex_overrides);
+              if (loaded.existing_capex_overrides) setExistingCapexOverrides(loaded.existing_capex_overrides);
+              if (typeof loaded.provision_pct !== 'undefined') setProvisionPct(loaded.provision_pct);
+              if (typeof loaded.customer_penalty_pct !== 'undefined') setCustomerPenaltyPct(loaded.customer_penalty_pct);
+              if (typeof loaded.vendor_penalty_pct !== 'undefined') setVendorPenaltyPct(loaded.vendor_penalty_pct);
+              // Set step to 3 to show the rates section (which contains Calculate Revenue button)
+              setStep(3);
+            } else {
+              // If no data, at least set the LOB
+              setLob(saved);
+              setStep(2);
+            }
+          } catch (err) {
+            console.error('Failed to load saved LOB:', err);
+            // On error, at least set the LOB
+            setLob(saved);
+            setStep(2);
+          }
+        };
+        loadSavedLob();
+      }
+    }
+  }, []);
 
   const markDirty = () => { if(combos.length>0) setDimensionDirty(true); };
   const addCustomer = () => { if(newCustomer && !customers.includes(newCustomer)) { setCustomers([...customers,newCustomer]); markDirty(); } setNewCustomer(''); };
@@ -274,85 +1084,47 @@ function VolumeDesignFlow() {
     setCombos(list=> list.map((c,i)=> i===idx? {...c, exit_volumes:{...c.exit_volumes, [year]: Number(value)}}: c));
   };
 
-  const [volumeResult,setVolumeResult]=useState(null); // result of volume aggregation
-  const [revenueResult,setRevenueResult]=useState(null); // result of revenue calculation
-  const [loading,setLoading]=useState(false); const [error,setError]=useState(null);
-  // Rates state
-  const [rates, setRates] = useState({}); // key -> {recurring_rate, one_time_rate}
-  const [formulaRecurring, setFormulaRecurring] = useState('volume * recurring_rate');
-  // Leave formulaOneTime empty by default so backend uses its built-in spread logic
-  const [formulaOneTime, setFormulaOneTime] = useState('');
-  const [baseExitYear, setBaseExitYear] = useState('');
-  // Removed global freshOffsetMonths; now per-combination fresh_offset_months
-  const [includeFresh, setIncludeFresh] = useState(true); // Option B: ON means include fresh volumes
-  const [useUploadExisting, setUseUploadExisting] = useState(false);
-  const [uploadInfo, setUploadInfo] = useState(null);
-  // Opex
-  const DEFAULT_OPEX_ITEMS = [
-    'Rent',
-    'Electricity',
-    'People Cost',
-    'Network O&M',
-    'Warehouse Rental',
-    'Operational Others',
-    'Travelling & Sales Promotions',
-    'Freight Internal & other direct',
-    'Insurance',
-    'Passthrough Expense',
-    'Loss on Sale of Scrap',
-    'Software & IT'
-  ];
-  const [opexItems, setOpexItems] = useState(DEFAULT_OPEX_ITEMS.map(name => ({ name })));
-  const [newOpexName, setNewOpexName] = useState('');
-  const [opexRates, setOpexRates] = useState({}); // key -> { itemName: {existing_rate, fresh_rate} }
-  // Existing Opex overrides (global per item, replaces existing portion only)
-  const [useUploadOpexExisting, setUseUploadOpexExisting] = useState(false);
-  const [existingOpexOverrides, setExistingOpexOverrides] = useState({}); // item -> {month:value}
-  const [opexUploadInfo, setOpexUploadInfo] = useState(null);
-  // P&L percentage assumptions
-  const [provisionPct, setProvisionPct] = useState(0); // % of Gross Revenue
-  const [customerPenaltyPct, setCustomerPenaltyPct] = useState(0); // % of Net Revenue (cost)
-  const [vendorPenaltyPct, setVendorPenaltyPct] = useState(0); // % of Net Revenue (refund / benefit)
-  // CAPEX state
-  const CAPEX_GROUPS = ['First Time Inventory','First Time Capex','Capex People','Replacement Inventory','Replacement Capex','ROW Deposit','Deposit Refund'];
-  const DEFAULT_CAPEX_ITEMS = [
-    // First Time Inventory
-    { name: 'Battery, SMPS & Cabinet - First Time', group: 'First Time Inventory', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    { name: 'Pole - First Time', group: 'First Time Inventory', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    { name: 'Fiber - First Time', group: 'First Time Inventory', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    { name: 'Antenna - First Time', group: 'First Time Inventory', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    { name: 'Others - First Time', group: 'First Time Inventory', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    // First Time Capex
-    { name: 'Acquisition - First Time', group: 'First Time Capex', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    { name: 'IBD - First Time', group: 'First Time Capex', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    { name: 'MC & EB Permission - First Time', group: 'First Time Capex', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    { name: 'Other Services - First Time', group: 'First Time Capex', type: 'first_time', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    // Replacement Inventory
-    { name: 'Battery, SMPS & Cabinet - Replacement', group: 'Replacement Inventory', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    { name: 'Pole - Replacement', group: 'Replacement Inventory', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    { name: 'Fiber - Replacement', group: 'Replacement Inventory', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    { name: 'Antenna - Replacement', group: 'Replacement Inventory', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    { name: 'Others - Replacement', group: 'Replacement Inventory', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    // Replacement Capex
-    { name: 'Acquisition - Replacement', group: 'Replacement Capex', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    { name: 'IBD - Replacement', group: 'Replacement Capex', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    { name: 'MC & EB Permission - Replacement', group: 'Replacement Capex', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    { name: 'Other Services - Replacement', group: 'Replacement Capex', type: 'replacement', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    // Capex People
-    { name: 'Capex People', group: 'Capex People', type: 'people', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    // ROW Deposit
-    { name: 'ROW Deposit', group: 'ROW Deposit', type: 'deposit_refund', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: false },
-    // Deposit Refund
-    { name: 'Deposit Refund', group: 'Deposit Refund', type: 'deposit_refund', recognition_offset_months: 0, cashflow_offset_months: 0, is_refund: true }
-  ];
-  const [capexItems, setCapexItems] = useState(DEFAULT_CAPEX_ITEMS);
-  const [newCapexName, setNewCapexName] = useState('');
-  const [newCapexGroup, setNewCapexGroup] = useState('First Time Capex');
-  const [capexRates, setCapexRates] = useState({}); // key -> { itemName: {existing_rate, fresh_rate} }
-  const [existingCapexOverrides, setExistingCapexOverrides] = useState({}); // placeholder for future upload
-
   const dimensionOrder = ['customer','circle','type', ...extraLevels.filter(l=> l.values.length>0).map(l=> l.name)];
   const hasReplacementCapex = capexItems.some(it => it.type === 'replacement');
+
+  const capexGroupSummary = useMemo(() => {
+    if (!revenueResult || !revenueResult.capex_items || revenueResult.capex_items.length === 0) return null;
+    const months = FISCAL_MONTHS;
+    const groupHeaders = [
+      'First Time Inventory',
+      'First Time Capex',
+      'Replacement Inventory',
+      'Replacement Capex',
+      'Capex People',
+      'ROW Deposit',
+      'Deposit Refund'
+    ];
+
+    const capexGroupMonthly = {};
+    groupHeaders.forEach(group => {
+      capexGroupMonthly[group] = { total: 0 };
+      months.forEach(m => { capexGroupMonthly[group][m] = 0; });
+    });
+
+    (revenueResult.capex_items || []).forEach(item => {
+      if (!item || !groupHeaders.includes(item.group)) return;
+      months.forEach(m => { capexGroupMonthly[item.group][m] += item.monthly?.[m] || 0; });
+      capexGroupMonthly[item.group].total += item.total || 0;
+    });
+
+    const sum = (obj)=> months.reduce((a,m)=> a + (obj?.[m] || 0), 0);
+
+    return {
+      months,
+      groupHeaders,
+      capexGroupMonthly,
+      netOp: revenueResult.monthly_cash_net_operating || {},
+      netCash: revenueResult.monthly_net_cashflow || {},
+      cumNet: revenueResult.monthly_cum_net_cashflow || {},
+      peakFunding: revenueResult.peak_funding || 0,
+      sum
+    };
+  }, [revenueResult]);
 
   const downloadTemplate = async () => {
     const dims = dimensionOrder.join(',');
@@ -509,15 +1281,52 @@ function VolumeDesignFlow() {
   };
 
   const runRevenueCalc = async () => {
+    // Don't run for Total LOB (it has its own calculation)
+    if (lob === TOTAL_LOB) {
+      setError('Use "Calculate Total" button for aggregated view');
+      return;
+    }
+    
+    // Validate required fields
+    if (!fiscalYear) {
+      setError('Please set a Fiscal Year first');
+      return;
+    }
+    if (!lob) {
+      setError('Please select a LOB first');
+      return;
+    }
+    if (!combos || combos.length === 0) {
+      setError('Please generate combinations first');
+      return;
+    }
+    
+    const included = combos.filter(c=> c.included!==false);
+    if (included.length === 0) {
+      setError('Please include at least one combination');
+      return;
+    }
+    
   setLoading(true); setError(null); setRevenueResult(null);
         try {
           const dimensions = ['customer','circle','type', ...extraLevels.filter(l=> l.values.length>0).map(l=> l.name)];
           // Build volume combinations (only included)
-          const included = combos.filter(c=> c.included!==false);
+          // Check if volumes exist for the fiscal year
+          const hasVolumes = included.some(c => {
+            const fyVolumes = c.volumes?.[fiscalYear];
+            return fyVolumes && Object.values(fyVolumes).some(v => Number(v) > 0);
+          });
+          
+          if (!hasVolumes) {
+            setError(`No volumes entered for ${fiscalYear}. Please enter and save fresh volumes first.`);
+            setLoading(false);
+            return;
+          }
+          
           const volumePayload = included.map(c=> ({
             dimensions: c.dimensions,
-            volumes: c.volumes,
-            exit_volumes: c.exit_volumes,
+            volumes: c.volumes || {},
+            exit_volumes: c.exit_volumes || {},
             existing_revenue: c.existing_revenue || {},
             existing_cashflow: c.existing_cashflow || {},
             included:true,
@@ -530,11 +1339,24 @@ function VolumeDesignFlow() {
             cashflow_one_time_offset_months: c.cashflow_one_time_offset_months === null || c.cashflow_one_time_offset_months === undefined ? null : Number(c.cashflow_one_time_offset_months) || 0,
             capex_cashflow_offset_months: Number(c.capex_cashflow_offset_months) || 0
           }));
+          
+          console.log('Volume payload summary:', {
+            count: volumePayload.length,
+            hasVolumes: volumePayload.some(v => Object.keys(v.volumes || {}).length > 0),
+            sampleVolumes: volumePayload[0]?.volumes
+          });
           const ratePayload = included.map(c=> {
             const key = Object.values(c.dimensions).join('|');
             const r = rates[key] || {recurring_rate:0, one_time_rate:0, existing_recurring_rate:0, existing_one_time_rate:0};
             return { dimensions: c.dimensions, recurring_rate: r.recurring_rate||0, one_time_rate: r.one_time_rate||0, existing_recurring_rate: r.existing_recurring_rate||0, existing_one_time_rate: r.existing_one_time_rate||0, one_time_month: null };
           });
+          
+          const hasRates = ratePayload.some(r => (Number(r.recurring_rate) || 0) !== 0 || (Number(r.one_time_rate) || 0) !== 0 || (Number(r.existing_recurring_rate) || 0) !== 0 || (Number(r.existing_one_time_rate) || 0) !== 0);
+          if (!hasRates) {
+            setError('No rates entered. Please enter recurring/one-time rates before calculating.');
+            setLoading(false);
+            return;
+          }
           // Always use default OPEX items for backend calculation
           const opexItemsToSend = DEFAULT_OPEX_ITEMS.map(name => ({ name }));
           const opexRatesPayload = [];
@@ -558,26 +1380,40 @@ function VolumeDesignFlow() {
           });
           const existingOpexOverridesArr = Object.entries(existingOpexOverrides).map(([item, months])=> ({ item, fiscal_year: fiscalYear, months }));
           const existingCapexOverridesArr = Object.entries(existingCapexOverrides).map(([item, months])=> ({ item, fiscal_year: fiscalYear, months }));
-          const body = { lob, fiscal_year: fiscalYear, volumes: volumePayload, rates: ratePayload, formula_recurring: formulaRecurring || null, formula_one_time: formulaOneTime || null, base_exit_year: baseExitYear || null, include_fresh_volumes: includeFresh, opex_items: opexItems, opex_rates: opexRatesPayload, capex_items: capexItems, capex_rates: capexRatesPayload };
+          const body = { fiscal_year: fiscalYear, volumes: volumePayload, rates: ratePayload, formula_recurring: formulaRecurring || null, formula_one_time: formulaOneTime || null, base_exit_year: baseExitYear || null, include_fresh_volumes: includeFresh, opex_items: opexItems, opex_rates: opexRatesPayload, capex_items: capexItems, capex_rates: capexRatesPayload };
           if(existingOpexOverridesArr.length) body.existing_opex_overrides = existingOpexOverridesArr;
           if(existingCapexOverridesArr.length) body.existing_capex_overrides = existingCapexOverridesArr;
-          console.log('Revenue calculation payload:', body);
+          console.log('Revenue calculation payload:', { lob, ...body });
           console.log('Volume payload offsets:', volumePayload.map(v => ({ dims: v.dimensions, recurring_offset: v.recurring_offset_months, one_time_offset: v.one_time_offset_months })));
-          const resp = await fetch('/api/revenue/calculate', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
-          if(!resp.ok) {
-            let errorMsg = 'Revenue API error';
-            try {
-              const errJson = await resp.json();
-              if(errJson && errJson.detail) {
-                if(typeof errJson.detail === 'string') errorMsg = errJson.detail;
-                else if(errJson.detail.errors) errorMsg = errJson.detail.errors.join('\n');
-              }
-            } catch(e) {}
-            throw new Error(errorMsg);
+          // Use the API helper function for consistent base URL handling
+          console.log('Calling calculateRevenue with:', { lob, bodyKeys: Object.keys(body), volumeCount: volumePayload.length, rateCount: ratePayload.length });
+          const revRaw = await calculateRevenue(lob, body);
+          console.log('Revenue calculation response received:', revRaw);
+          if (!revRaw) {
+            throw new Error('Empty response from server');
           }
-          const rev = await resp.json();
+          // Validate response structure
+          const rev = normalizeRevenueResponse(revRaw);
+          if (!rev.rows && !rev.monthly_totals) {
+            console.warn('Unexpected response structure:', revRaw);
+            throw new Error('Invalid response format from server. Expected rows or monthly_totals.');
+          }
+          console.log('Setting revenueResult, rows count:', rev.rows?.length || 0, 'has monthly_totals:', !!rev.monthly_totals);
           setRevenueResult(rev);
-        } catch(e){ setError(e.message);} finally { setLoading(false);} }
+          // Show success message
+          const rowCount = rev.rows?.length || 0;
+          setSuccess(`Revenue calculation completed successfully! ${rowCount} combination(s) calculated.`);
+          setError(null);
+          // Auto-dismiss success message after 5 seconds
+          setTimeout(() => setSuccess(null), 5000);
+        } catch(e){ 
+          console.error('Revenue calculation error:', e);
+          setError(e.message || 'Calculation failed. Check console for details.');
+          setSuccess(null);
+        } finally { 
+          setLoading(false);
+        }
+  }
   const calculate = async () => {
   setError(null); setLoading(true); setVolumeResult(null);
     try {
@@ -596,67 +1432,239 @@ function VolumeDesignFlow() {
     if(lastDimSignature && sig !== lastDimSignature) setDimensionDirty(true);
   },[customers,circles,extraLevels,fiscalYear]);
 
+  // Scroll to fresh volumes section when triggered from header button
+  useEffect(() => {
+    if (scrollToFreshVolumes && freshVolumesRef.current) {
+      setTimeout(() => {
+        freshVolumesRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 100);
+    }
+  }, [scrollToFreshVolumes]);
+
   return (
-    <div style={{border:'1px solid #ccc', padding:20, marginTop:24}}>
-      <h2>Volume Design (Dynamic)</h2>
+    <>
+      <div className="panel">
+      <h2 className="section-title">Volume Design (Dynamic)</h2>
       {step===1 && (
-        <div>
+        <div className="form-group">
           <label>Fiscal Year: <input value={fiscalYearInput} onChange={e=>setFiscalYearInput(e.target.value)} placeholder="FY25-26" /></label>
-          <button style={{marginLeft:10}} onClick={lockFiscalYear}>Next</button>
-          <div style={{marginTop:6, fontSize:12}}>Format FYYY-YY (e.g. FY25-26)</div>
+          <button onClick={lockFiscalYear}>Next</button>
+          <div style={{marginTop:6, fontSize:12, color:'var(--color-muted)'}}>Format FYYY-YY (e.g. FY25-26)</div>
         </div>
       )}
           {step>1 && (
-        <div style={{marginBottom:8}}>
-          <b>FY:</b> {fiscalYear} | Prior Years: {priorYears.join(', ')} <button onClick={()=> { if(window.confirm('Changing Fiscal Year will clear LOB and all modeling data. Continue?')){ setStep(1); setFiscalYear(null); setLob(''); resetModelState(); } }}>Change FY</button>
+        <div className="fy-lob-info">
+          <span><strong>FY:</strong> {fiscalYear} | Prior Years: {priorYears.join(', ')}</span>
+          <button className="btn-secondary" onClick={()=> { 
+            if(window.confirm('Changing Fiscal Year will clear LOB and all modeling data. Continue?')){ 
+              // Preserve the current fiscalYearInput value, but unlock it
+              // Reset locked fiscalYear and step
+              setFiscalYear(null);
+              setPriorYears([]);
+              setLob('');
+              localStorage.removeItem('currentLob');
+              resetModelState();
+              setStep(1);
+              // Clear revenue/volume results
+              setRevenueResult(null);
+              setVolumeResult(null);
+            } 
+          }}>Change FY</button>
         </div>
       )}
       {fiscalYear && step===2 && (
         <div style={{marginBottom:16}}>
-          <h3 style={{marginTop:0}}>Select LOB</h3>
-          <select value={lob} onChange={e=> handleLobChange(e.target.value)}>
+          <h3 className="panel-heading">Select LOB</h3>
+          <select value={lob} onChange={e=> handleLobChange(e.target.value)} style={{padding:'8px 12px', borderRadius:'var(--radius-md)', border:'1px solid var(--color-border)', fontSize:'14px'}}>
             <option value=''>-- Choose LOB --</option>
             {LOBS.map(l=> <option key={l} value={l}>{l}</option>)}
           </select>
         </div>
       )}
-      {/* All LOBs now supported: show modeling flow for any selected LOB */}
       {fiscalYear && step>=3 && lob && (
         <div style={{marginBottom:16}}>
-          <div style={{marginBottom:8}}>
-            <b>LOB:</b> {lob} <button onClick={() => setStep(2)}>Change LOB</button>
+          <div className="fy-lob-info">
+            <span><strong>LOB:</strong> {lob}</span>
+            <button className="btn-secondary" onClick={() => setStep(2)}>Change LOB</button>
+            {fiscalYear && lob && lob !== TOTAL_LOB && (
+              <button
+                style={{marginLeft:12}}
+                onClick={()=> runRevenueCalc()}
+                disabled={loading || combos.length===0}
+                title={combos.length===0 ? 'Generate combinations first' : 'Calculate revenue and show tables'}
+              >
+                {loading ? 'Calculating...' : 'Calculate Revenue'}
+              </button>
+            )}
+            {fiscalYear && lob === TOTAL_LOB && (
+              <button
+                style={{marginLeft:12}}
+                onClick={()=> recalcTotalAgg()}
+                disabled={totalAggLoading}
+                title="Recalculate Total across all LOBs"
+              >
+                {totalAggLoading ? 'Calculating...' : 'Calculate Total'}
+              </button>
+            )}
           </div>
         </div>
       )}
-      {fiscalYear && lob && step>=3 && (
-        <div style={{border:'1px solid #ddd', padding:12, marginBottom:16, background:'#fafafa'}}>
-          <h3 style={{marginTop:0}}>Dimension Definition</h3>
-          <div>
-            <b>Customers</b>
-            <div style={{display:'flex', gap:8, flexWrap:'wrap', marginTop:4}}>
-              {customers.map(c=> <span key={c} style={{background:'#eef', padding:'4px 8px', borderRadius:4}}>{c} <button onClick={()=>removeCustomer(c)}>x</button></span>)}
+      {fiscalYear && lob === TOTAL_LOB && step>=3 && (
+        <div className="panel" style={{marginTop:12}}>
+          <h3 className="section-title">Total (All LOBs) — P&L + Cashflow Summary</h3>
+          {totalAggError && <div style={{color:'red', marginTop:8}}>Error: {totalAggError}</div>}
+          {!totalAgg && !totalAggLoading && (
+            <div style={{fontSize:13, color:'var(--color-muted)'}}>
+              Click <b>Calculate Total</b> to aggregate the Profit & Loss and Cashflow summaries across all LOBs.
             </div>
-            <div style={{marginTop:6}}>
-              <input value={newCustomer} onChange={e=>setNewCustomer(e.target.value)} placeholder="Add customer" /> <button onClick={addCustomer}>Add</button>
+          )}
+          {totalAgg && (
+            (() => {
+              const months = totalAgg.months || FISCAL_MONTHS;
+              const sumObj = (obj) => months.reduce((a,m)=> a + (obj?.[m] || 0), 0);
+              const fmt1 = (v) => Number(v || 0).toFixed(1);
+              const fmtParens1 = (v) => {
+                const n = Number(v || 0);
+                return n < 0 ? `(${Math.abs(n).toFixed(1)})` : n.toFixed(1);
+              };
+              const { pnl, cashflow } = totalAgg;
+              return (
+                <>
+                  <div style={{marginTop:8, fontSize:12, color:'var(--color-muted)'}}>
+                    <div><b>Included:</b> {totalAgg.includedLobs?.length ? totalAgg.includedLobs.join(', ') : 'None'}</div>
+                    {totalAgg.skippedLobs?.length > 0 && (
+                      <div style={{marginTop:4}}>
+                        <b>Skipped:</b> {totalAgg.skippedLobs.map(s=> `${s.lob} (${s.reason})`).join(', ')}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* P&L Summary */}
+                  <div className="section" style={{marginTop:24}}>
+                    <h3 className="section-title">Profit & Loss Summary (₹ in Millions)</h3>
+                    <div className="table-wrapper">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Line Item</th>
+                            {months.map(m=> <th key={m}>{m}</th>)}
+                            <th>{fiscalYear || 'Year Total'}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr><td>One-time Revenue</td>{months.map(m=> <td className="num-cell" key={m}>{formatMillion((pnl.oneTime||{})[m]||0)}</td>)}<td className="num-cell">{formatMillion(sumObj(pnl.oneTime))}</td></tr>
+                          <tr><td>Recurring Revenue</td>{months.map(m=> <td className="num-cell" key={m}>{formatMillion((pnl.recurring||{})[m]||0)}</td>)}<td className="num-cell">{formatMillion(sumObj(pnl.recurring))}</td></tr>
+                          <tr style={{background:'var(--color-surface)'}}><td><b>Gross Revenue</b></td>{months.map(m=> <td className="num-cell" key={m}><b>{formatMillion((pnl.gross||{})[m]||0)}</b></td>)}<td className="num-cell"><b>{formatMillion(sumObj(pnl.gross))}</b></td></tr>
+                          <tr><td>Provision for Doubtful Debts</td>{months.map(m=> <td className="num-cell" key={m}>{formatMillion((pnl.provDD||{})[m]||0)}</td>)}<td className="num-cell">{formatMillion(sumObj(pnl.provDD))}</td></tr>
+                          <tr style={{background:'var(--color-surface)'}}><td><b>Net Revenue</b></td>{months.map(m=> <td className="num-cell" key={m}><b>{formatMillion((pnl.net||{})[m]||0)}</b></td>)}<td className="num-cell"><b>{formatMillion(sumObj(pnl.net))}</b></td></tr>
+                          <tr><td colSpan={months.length+2} style={{background:'var(--color-border)', fontWeight:'bold'}}>Direct Opex</td></tr>
+                          {(pnl.opexItems || []).map((it,i)=> (
+                            <tr key={`pl-opx-tot-${i}`}>
+                              <td style={{paddingLeft:20}}>{it.name}</td>
+                              {months.map(m=> <td className="num-cell" key={m}>{formatMillion(it.monthly?.[m]||0)}</td>)}
+                              <td className="num-cell">{formatMillion(it.total||0)}</td>
+                            </tr>
+                          ))}
+                          <tr style={{background:'var(--color-surface)'}}><td><b>Grand Total Direct Opex</b></td>{months.map(m=> <td className="num-cell" key={m}><b>{formatMillion((pnl.directOpexTotals||{})[m]||0)}</b></td>)}<td className="num-cell"><b>{formatMillion(sumObj(pnl.directOpexTotals))}</b></td></tr>
+                          <tr style={{background:'var(--color-success-bg)'}}><td><b>Operating Margin</b></td>{months.map(m=> <td className="num-cell" key={m}><b>{formatMillion((pnl.operMargin||{})[m]||0)}</b></td>)}<td className="num-cell"><b>{formatMillion(sumObj(pnl.operMargin))}</b></td></tr>
+                          <tr><td colSpan={months.length+2} style={{background:'var(--color-border)', fontWeight:'bold'}}>Penalty</td></tr>
+                          <tr><td style={{paddingLeft:20}}>Customer Penalty</td>{months.map(m=> <td className="num-cell" key={m}>{formatMillion((pnl.customerPenalty||{})[m]||0)}</td>)}<td className="num-cell">{formatMillion(sumObj(pnl.customerPenalty))}</td></tr>
+                          <tr><td style={{paddingLeft:20}}>Vendor Penalty</td>{months.map(m=> <td className="num-cell" key={m}>{formatMillion((pnl.vendorPenalty||{})[m]||0)}</td>)}<td className="num-cell">{formatMillion(sumObj(pnl.vendorPenalty))}</td></tr>
+                          <tr style={{background:'var(--color-surface)'}}><td><b>Total Penalty</b></td>{months.map(m=> <td className="num-cell" key={m}><b>{formatMillion((pnl.totalPenalty||{})[m]||0)}</b></td>)}<td className="num-cell"><b>{formatMillion(sumObj(pnl.totalPenalty))}</b></td></tr>
+                          <tr style={{background:'var(--color-surface)'}}><td><b>Operating Margin (After Penalty)</b></td>{months.map(m=> <td className="num-cell" key={m}><b>{formatMillion((pnl.operMarginAfterPenalty||{})[m]||0)}</b></td>)}<td className="num-cell"><b>{formatMillion(sumObj(pnl.operMarginAfterPenalty))}</b></td></tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  {/* Cashflow Summary */}
+                  <div className="section" style={{marginTop:28}}>
+                    <h3 className="section-title">Cashflow Summary (₹ in Millions)</h3>
+                    <div className="table-wrapper">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Line Item</th>
+                            {months.map(m=> <th key={m}>{m}</th>)}
+                            <th>{fiscalYear || 'Year Total'}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr><td>One-time Inflow</td>{months.map(m=> <td key={m} className="num-cell">{fmt1((cashflow.cashOne||{})[m])}</td>)}<td className="num-cell">{fmt1(sumObj(cashflow.cashOne))}</td></tr>
+                          <tr><td>Recurring Inflow</td>{months.map(m=> <td key={m} className="num-cell">{fmt1((cashflow.cashRec||{})[m])}</td>)}<td className="num-cell">{fmt1(sumObj(cashflow.cashRec))}</td></tr>
+                          <tr><td>Passthrough Inflow</td>{months.map(m=> <td key={m} className="num-cell">{fmt1((cashflow.cashPass||{})[m])}</td>)}<td className="num-cell">{fmt1(sumObj(cashflow.cashPass))}</td></tr>
+                          <tr style={{background:'var(--color-surface)'}}><td><b>Gross Inflow</b></td>{months.map(m=> <td key={m} className="num-cell"><b>{fmt1((cashflow.cashGross||{})[m])}</b></td>)}<td className="num-cell"><b>{fmt1(sumObj(cashflow.cashGross))}</b></td></tr>
+                          <tr><td>Provision for Doubtful Debts</td>{months.map(m=> <td key={m} className="num-cell">{fmt1((cashflow.cfProv||{})[m])}</td>)}<td className="num-cell">{fmt1(sumObj(cashflow.cfProv))}</td></tr>
+                          <tr style={{background:'var(--color-surface)'}}><td><b>Net Inflow</b></td>{months.map(m=> <td key={m} className="num-cell"><b>{fmt1((cashflow.cfNetInflow||{})[m])}</b></td>)}<td className="num-cell"><b>{fmt1(sumObj(cashflow.cfNetInflow))}</b></td></tr>
+                          <tr><td colSpan={months.length+2} style={{background:'var(--color-border)', fontWeight:'bold'}}>Outflow</td></tr>
+                          {(cashflow.outflowItems || []).map((it,i)=> (
+                            <tr key={`cf-out-tot-${i}`}>
+                              <td style={{paddingLeft:20}}>{it.name}</td>
+                              {months.map(m=> <td key={m} className="num-cell">{fmtParens1(-(it.monthly?.[m]||0))}</td>)}
+                              <td className="num-cell">{fmtParens1(-(it.total||0))}</td>
+                            </tr>
+                          ))}
+                          <tr style={{background:'var(--color-surface)'}}><td><b>Grand Total Outflow</b></td>{months.map(m=> <td key={m} className="num-cell"><b>{fmtParens1(-((cashflow.outflowTotals||{})[m]||0))}</b></td>)}<td className="num-cell"><b>{fmtParens1(-sumObj(cashflow.outflowTotals))}</b></td></tr>
+                          <tr style={{background:'var(--color-success-bg)'}}><td><b>Net Operating Flow</b></td>{months.map(m=> <td key={m} className="num-cell"><b>{fmt1((cashflow.cfNetOperating||{})[m])}</b></td>)}<td className="num-cell"><b>{fmt1(sumObj(cashflow.cfNetOperating))}</b></td></tr>
+                          <tr><td colSpan={months.length+2} style={{background:'var(--color-border)', fontWeight:'bold'}}>Penalty</td></tr>
+                          <tr><td style={{paddingLeft:20}}>Customer Penalty</td>{months.map(m=> <td key={m} className="num-cell">{fmtParens1(-((cashflow.cfCustPen||{})[m]||0))}</td>)}<td className="num-cell">{fmtParens1(-sumObj(cashflow.cfCustPen))}</td></tr>
+                          <tr><td style={{paddingLeft:20}}>Vendor Penalty</td>{months.map(m=> <td key={m} className="num-cell">{fmtParens1(-((cashflow.cfVendPen||{})[m]||0))}</td>)}<td className="num-cell">{fmtParens1(-sumObj(cashflow.cfVendPen))}</td></tr>
+                          <tr style={{background:'var(--color-surface)'}}><td><b>Total Penalty</b></td>{months.map(m=> <td key={m} className="num-cell"><b>{fmtParens1(-((cashflow.cfTotPen||{})[m]||0))}</b></td>)}<td className="num-cell"><b>{fmtParens1(-sumObj(cashflow.cfTotPen))}</b></td></tr>
+                          <tr style={{background:'var(--color-surface)'}}><td><b>Net Operating Flow (Post Penalty)</b></td>{months.map(m=> <td key={m} className="num-cell"><b>{fmt1((cashflow.cfNetPost||{})[m])}</b></td>)}<td className="num-cell"><b>{fmt1(sumObj(cashflow.cfNetPost))}</b></td></tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </>
+              );
+            })()
+          )}
+        </div>
+      )}
+
+      {fiscalYear && lob && step>=3 && lob !== TOTAL_LOB && (
+        <div className="panel">
+          <div className="dimension-definition-header">
+            <h3 className="panel-heading">Dimension Definition</h3>
             </div>
+          <div className="dimension-section">
+            <h3>Customers</h3>
+            <div className="chips-container">
+              {customers.map(c=> (
+                <span key={c} className="chip chip--customer">
+                  {c}
+                  <button onClick={()=>removeCustomer(c)}>×</button>
+                </span>
+              ))}
+            </div>
+            <div className="input-with-button">
+              <input value={newCustomer} onChange={e=>setNewCustomer(e.target.value)} placeholder="Add customer" />
+              <button onClick={addCustomer}>Add</button>
           </div>
-          <div style={{marginTop:14}}>
-            <b>{isSmallCell ? 'Site Types' : 'Circles'}</b>
-            <div style={{display:'flex', gap:8, flexWrap:'wrap', marginTop:4}}>
-              {dimensionList.map(d=> <span key={d} style={{background:'#efe', padding:'4px 8px', borderRadius:4}}>{d} <button onClick={()=>removeDimension(d)}>x</button></span>)}
             </div>
-            <div style={{marginTop:6}}>
-              <input value={newDimension} onChange={e=>setNewDimension(e.target.value)} placeholder={isSmallCell ? 'Add site type' : 'Add circle'} /> <button onClick={addDimension}>Add</button>
+          <div className="dimension-section">
+            <h3>{isSmallCell ? 'Site Types' : 'Circles'}</h3>
+            <div className="chips-container">
+              {dimensionList.map(d=> (
+                <span key={d} className="chip chip--circle">
+                  {d}
+                  <button onClick={()=>removeDimension(d)}>×</button>
+                </span>
+              ))}
+            </div>
+            <div className="input-with-button">
+              <input value={newDimension} onChange={e=>setNewDimension(e.target.value)} placeholder={isSmallCell ? 'Add site type' : 'Add circle'} />
+              <button onClick={addDimension}>Add</button>
             </div>
           </div>
           <div style={{marginTop:18}}>
             <b>Optional Extra Levels</b>
-            {extraLevels.length===0 && <div style={{fontSize:12,color:'#666', marginTop:4}}>No extra levels yet.</div>}
+            {extraLevels.length===0 && <div style={{fontSize:12,color:'var(--color-muted)', marginTop:4}}>No extra levels yet.</div>}
             {extraLevels.map((lvl, idx)=>(
-              <div key={idx} style={{border:'1px solid #aaa', padding:8, marginTop:8}}>
+              <div key={idx} className="extra-level-card">
                 <b>{lvl.name}</b> <button onClick={()=>deleteLevel(idx)}>Delete Level</button>
                 <div style={{display:'flex', gap:6, flexWrap:'wrap', marginTop:6}}>
-                  {lvl.values.map(v=> <span key={v} style={{background:'#ddd', padding:'2px 6px', borderRadius:4}}>{v} <button onClick={()=>removeValue(idx,v)}>x</button></span>)}
+                  {lvl.values.map(v=> <span key={v} className="chip chip--extra">{v} <button onClick={()=>removeValue(idx,v)}>×</button></span>)}
                 </div>
                 <div style={{marginTop:6}}>
                   <input value={newLevelValue} onChange={e=>setNewLevelValue(e.target.value)} placeholder={`Add value to ${lvl.name}`} /> <button onClick={()=>addValueToLevel(idx)}>Add Value</button>
@@ -669,7 +1677,7 @@ function VolumeDesignFlow() {
           </div>
           <div style={{marginTop:16}}>
             <button disabled={!(customers.length)} onClick={()=>generateCombos(true)}>{combos.length? 'Regenerate Combinations' : 'Generate Combinations'}</button>
-            {dimensionDirty && <span style={{marginLeft:10, color:'#d9534f', fontSize:12}}>Dimensions changed – regenerate to apply (existing data preserved where possible)</span>}
+            {dimensionDirty && <span style={{marginLeft:10, color:'var(--color-danger)', fontSize:12}}>Dimensions changed – regenerate to apply (existing data preserved where possible)</span>}
           </div>
         </div>
       )}
@@ -753,45 +1761,22 @@ function VolumeDesignFlow() {
         </div>
       )}
   {fiscalYear && lob && combos.length>0 && (
-        <div style={{marginTop:20}}>
-          <h3>Fresh Monthly Volumes ({fiscalYear})</h3>
-          <div style={{fontSize:12, marginBottom:8}}>Enter monthly fresh volumes for each included combination.</div>
-          <div style={{overflowX:'auto'}}>
-            <table border={1} cellPadding={4} style={{borderCollapse:'collapse', minWidth:'80%'}}>
-              <thead>
-                <tr>
-                  <th>Combination</th>
-                  <th>Recurring Offset (m)</th>
-                  <th>One-Time Offset (m)</th>
-                  <th>CF Rec Offset (m)</th>
-                  <th>CF OT Offset (m)</th>
-                  <th>Capex CF Offset (m)</th>
-                  {FISCAL_MONTHS.map(m=> <th key={m}>{m}</th>)}
-                </tr>
-              </thead>
-              <tbody>
-                {combos.map((c,i)=> {
-                  if(c.included===false) return null;
-                  return (
-                    <tr key={i}>
-                      <td style={{whiteSpace:'nowrap'}}>{Object.values(c.dimensions).join(' / ')}</td>
-                      <td><input title='P&L recognition offset for recurring revenue (months)' type="number" min={0} style={{width:70}} value={c.recurring_offset_months||0} onChange={e=> setCombos(list=> list.map((cc,ii)=> ii===i? {...cc, recurring_offset_months: Number(e.target.value)||0}: cc))} /></td>
-                      <td><input title='P&L recognition offset for one-time revenue (months)' type="number" min={0} style={{width:70}} value={c.one_time_offset_months||0} onChange={e=> setCombos(list=> list.map((cc,ii)=> ii===i? {...cc, one_time_offset_months: Number(e.target.value)||0}: cc))} /></td>
-                      <td><input title='Cashflow offset for recurring inflow (months)' type="number" min={0} style={{width:70}} value={c.cashflow_recurring_offset_months ?? ''} onChange={e=> setCombos(list=> list.map((cc,ii)=> ii===i? {...cc, cashflow_recurring_offset_months: e.target.value===''? null : Number(e.target.value)||0}: cc))} /></td>
-                      <td><input title='Cashflow offset for one-time inflow (months)' type="number" min={0} style={{width:70}} value={c.cashflow_one_time_offset_months ?? ''} onChange={e=> setCombos(list=> list.map((cc,ii)=> ii===i? {...cc, cashflow_one_time_offset_months: e.target.value===''? null : Number(e.target.value)||0}: cc))} /></td>
-                      <td><input title='CAPEX cashflow offset added to per-item CAPEX CF offsets' type='number' min={0} style={{width:70}} value={c.capex_cashflow_offset_months||0} onChange={e=> setCombos(list=> list.map((cc,ii)=> ii===i? {...cc, capex_cashflow_offset_months: Number(e.target.value)||0}: cc))} /></td>
-                      {FISCAL_MONTHS.map(m=> {
-                        const v = (c.volumes[fiscalYear]||{})[m]||0; return (
-                          <td key={m}><input type="number" style={{width:80}} value={v} onChange={e=>updateMonth(i,m,e.target.value)} /></td>
-                        );
-                      })}
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+        <div style={{marginTop:20, padding:16, background:'var(--color-surface)', borderRadius:'var(--radius-md)', border:'1px solid var(--color-border)'}}>
+          <div style={{display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:12}}>
+            <div>
+              <h3 className="section-title" style={{marginBottom:4, margin:0}}>Fresh Monthly Volumes</h3>
+              <div style={{fontSize:13, color:'var(--color-muted)', marginTop:4}}>
+                Manage monthly fresh volumes on a dedicated page for better focus.
           </div>
-          {error && <div style={{color:'red', marginTop:8}}>Error: {error}</div>}
+            </div>
+            <button className="header-button" onClick={openFreshVolumes} style={{whiteSpace:'nowrap'}}>
+              Open Fresh Volumes Page
+            </button>
+          </div>
+        </div>
+      )}
+          {error && <div className="alert alert--error" style={{marginTop:8, marginBottom:8}}>Error: {error}</div>}
+          {success && <div className="alert alert--success" style={{marginTop:8, marginBottom:8}}>Success: {success}</div>}
           {volumeResult && (
             <div style={{marginTop:18}}>
               <h3>Results</h3>
@@ -843,8 +1828,7 @@ function VolumeDesignFlow() {
             </div>
           )}
         </div>
-      )}
-  {fiscalYear && lob && combos.length>0 && (
+          {fiscalYear && lob && combos.length>0 && (
         <div style={{marginTop:24}}>
           <h3>Rates (Recurring & One-Time)</h3>
           <div style={{fontSize:12, marginBottom:8}}>Specify rates. If a Base Exit Year is selected, existing volume from that year's exit will use Existing rates and fresh revenue uses cumulative fresh volumes each month.</div>
@@ -897,7 +1881,7 @@ function VolumeDesignFlow() {
               </tbody>
             </table>
           </div>
-          <div style={{marginTop:12}}>
+          <div className="button-group" style={{marginTop:12}}>
             <button onClick={()=> runRevenueCalc()} disabled={loading}>{loading? 'Calculating...' : 'Calculate Revenue'}</button>
           </div>
           {/* Opex Configuration */}
@@ -1034,11 +2018,16 @@ function VolumeDesignFlow() {
             )}
             {opexItems.length>0 && (
               <div style={{marginTop:16}}>
+                <div className="button-group">
                 <button onClick={()=> runRevenueCalc()} disabled={loading}>{loading? 'Calculating...' : 'Recalculate Opex'}</button>
+                </div>
               </div>
             )}
           </div>
+        </div>
+      )}
         {/* CAPEX configuration */}
+        {fiscalYear && lob && combos.length>0 && (
         <div style={{marginTop:50, borderTop:'2px solid #555', paddingTop:24}}>
           <h3>CAPEX Items</h3>
           <div style={{display:'flex', gap:12, flexWrap:'wrap', alignItems:'flex-end'}}>
@@ -1174,305 +2163,272 @@ function VolumeDesignFlow() {
                   </tbody>
                 </table>
               </div>
-              <div style={{marginTop:18}}>
+              <div className="button-group" style={{marginTop:18}}>
                 <button onClick={()=> runRevenueCalc()} disabled={loading}>{loading? 'Calculating...' : 'Recalculate CAPEX'}</button>
               </div>
             </div>
           )}
         </div>
-  {revenueResult && (
-            <div style={{marginTop:20}}>
-              {error && (
-                <div style={{color:'red', marginBottom:16}}>
-                  <b>Error:</b> {error}
-                </div>
-              )}
-              <h3>Revenue Result</h3>
-              {/** Helper for consistent 2-decimal formatting */}
-              {(() => { /* IIFE only to keep scope local */ })()}
-              <style>{`.num-cell{text-align:right;}`}</style>
-              {/** Formatting function */}
-              <script dangerouslySetInnerHTML={{__html:''}} />
-              {/** We'll define a local formatter */}
-              {/** (React JSX can't define functions inline easily for dynamic generation; using closure variable) */}
-              {(() => { if(!window.__fmt2) window.__fmt2 = (v)=> (v==null? '0.00': Number(v).toFixed(2)); })()}
-              {/* Table 1: Per Combination Monthly Total Revenue (months as columns) */}
-              <div style={{overflowX:'auto'}}>
-                <h4>Revenue by Combination (₹ in Millions)</h4>
-                <table border={1} cellPadding={4} style={{borderCollapse:'collapse', marginBottom:24}}>
-                  <thead>
-                    <tr>
-                      <th>Combination</th>
-                      {FISCAL_MONTHS.map(m=> <th key={m}>{m}</th>)}
-                      <th>{fiscalYear || 'Year Total'}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {revenueResult.rows.map((r,i)=> (
-                      <tr key={i}>
-                        <td>{Object.values(r.dimensions).join(' / ')}</td>
-                        {FISCAL_MONTHS.map(m=> <td className='num-cell' key={m}>{formatMillion((r.monthly_revenue||{})[m]||0)}</td>)}
-                        <td className='num-cell'>{formatMillion(r.total_revenue)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                  <tfoot>
-                    <tr>
-                      <td><b>Totals</b></td>
-                      {FISCAL_MONTHS.map(m=> <td className='num-cell' key={m}>{formatMillion(revenueResult.monthly_totals[m])}</td>)}
-                      <td className='num-cell'><b>{formatMillion(revenueResult.total_revenue)}</b></td>
-                    </tr>
-                  </tfoot>
-                </table>
-              </div>
-              {/* Table 2: Monthly Summary (months as rows) */}
-              <h4>Monthly Summary (₹ in Millions)</h4>
-              <table border={1} cellPadding={4} style={{borderCollapse:'collapse'}}>
+      )}
+  {revenueResult && (() => {
+    const months = FISCAL_MONTHS;
+    const sumObj = (obj) => months.reduce((a,m)=> a + (obj?.[m] || 0), 0);
+    const fmt1 = (v) => Number(v || 0).toFixed(1);
+    const fmtParens1 = (v) => {
+      const n = Number(v || 0);
+      return n < 0 ? `(${Math.abs(n).toFixed(1)})` : n.toFixed(1);
+    };
+
+    // ---- P&L computed (₹) ----
+    const oneTime = revenueResult.monthly_one_time_totals || {};
+    const recurring = revenueResult.monthly_recurring_totals || {};
+    const passthrough = {}; // placeholder zeros unless backend returns it later
+    const opexItemsRes = revenueResult.opex_items || [];
+    const directOpexTotals = {};
+    months.forEach(m=> { directOpexTotals[m] = opexItemsRes.reduce((a,it)=> a + (it.monthly?.[m] || 0), 0); });
+    const gross = {}; const provDD = {}; const net = {}; const operMargin = {};
+    const customerPenalty = {}; const vendorPenalty = {}; const totalPenalty = {}; const operMarginAfterPenalty = {};
+    months.forEach(m => {
+      gross[m] = (oneTime[m]||0) + (recurring[m]||0) + (passthrough[m]||0);
+      const baseGross = Math.max(gross[m], 0);
+      provDD[m] = baseGross * (provisionPct / 100);
+      net[m] = gross[m] - provDD[m];
+      operMargin[m] = net[m] - (directOpexTotals[m] || 0);
+      const baseNet = net[m] > 0 ? net[m] : 0;
+      customerPenalty[m] = baseNet * (customerPenaltyPct / 100);
+      vendorPenalty[m] = baseNet * (vendorPenaltyPct / 100);
+      totalPenalty[m] = customerPenalty[m] + vendorPenalty[m];
+      operMarginAfterPenalty[m] = operMargin[m] - totalPenalty[m];
+    });
+
+    // ---- Cashflow computed (Millions) ----
+    const cashRec = revenueResult.monthly_cash_recurring_inflow || {};
+    const cashOne = revenueResult.monthly_cash_one_time_inflow || {};
+    const cashPass = revenueResult.monthly_cash_passthrough_inflow || {};
+    const cashGross = revenueResult.monthly_cash_gross_inflow || {};
+    const plGrossRaw = revenueResult.monthly_totals || {}; // ₹
+    const plGrossMillions = {}; months.forEach(m => { plGrossMillions[m] = (plGrossRaw[m] || 0) / 1_000_000; });
+    const cfProv = {}; const cfNetInflow = {};
+    months.forEach(m => {
+      const base = Math.max(plGrossMillions[m] || 0, 0);
+      cfProv[m] = base * (provisionPct / 100);
+      cfNetInflow[m] = (cashGross[m] || 0) - cfProv[m];
+    });
+    const itemOutList = revenueResult.monthly_cash_outflow_items || [];
+    const outflowTotals = revenueResult.monthly_cash_outflow_totals || {};
+    const cfNetOperating = {}; const cfPenBase = {}; const cfCustPen = {}; const cfVendPen = {}; const cfTotPen = {}; const cfNetPost = {};
+    months.forEach(m => {
+      cfNetOperating[m] = (cfNetInflow[m] || 0) - (outflowTotals[m] || 0);
+      cfPenBase[m] = Math.max((plGrossMillions[m] || 0) - (cfProv[m] || 0), 0);
+      cfCustPen[m] = cfPenBase[m] * (customerPenaltyPct / 100);
+      cfVendPen[m] = cfPenBase[m] * (vendorPenaltyPct / 100);
+      cfTotPen[m] = cfCustPen[m] + cfVendPen[m];
+      cfNetPost[m] = cfNetOperating[m] - cfTotPen[m];
+    });
+
+    return (
+      <div className="panel" style={{marginTop:20}}>
+        {error && (
+          <div className="alert alert--error" style={{marginBottom:16}}>
+            <b>Error:</b> {error}
+          </div>
+        )}
+        {success && (
+          <div className="alert alert--success" style={{marginBottom:16}}>
+            <b>Success:</b> {success}
+          </div>
+        )}
+
+        <div style={{display:'flex', justifyContent:'space-between', alignItems:'center', gap:12, flexWrap:'wrap'}}>
+          <h3 className="section-title" style={{margin:0}}>Revenue Result</h3>
+          <button onClick={()=> runRevenueCalc()} disabled={loading}>
+            {loading ? 'Calculating...' : 'Recalculate'}
+          </button>
+        </div>
+
+        {/* Revenue by Combination */}
+        <div className="table-wrapper" style={{marginTop:16}}>
+          <h4 className="section-sub">Revenue by Combination (₹ in Millions)</h4>
+          <table>
+            <thead>
+              <tr>
+                <th>Combination</th>
+                {months.map(m=> <th key={m}>{m}</th>)}
+                <th>{fiscalYear || 'Year Total'}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(revenueResult.rows || []).map((r,i)=> (
+                <tr key={i}>
+                  <td>{Object.values(r.dimensions || {}).join(' / ')}</td>
+                  {months.map(m=> <td className="num-cell" key={m}>{formatMillion((r.monthly_revenue||{})[m]||0)}</td>)}
+                  <td className="num-cell">{formatMillion(r.total_revenue||0)}</td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr>
+                <td><b>Totals</b></td>
+                {months.map(m=> <td className="num-cell" key={m}>{formatMillion((revenueResult.monthly_totals||{})[m]||0)}</td>)}
+                <td className="num-cell"><b>{formatMillion(revenueResult.total_revenue||0)}</b></td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+
+        {/* Monthly Summary */}
+        <div className="table-wrapper" style={{marginTop:24}}>
+          <h4 className="section-sub">Monthly Summary (₹ in Millions)</h4>
+          <table>
+            <thead>
+              <tr>
+                <th>Month</th>
+                <th>One-Time Revenue</th>
+                <th>Recurring Revenue</th>
+                <th>Total Revenue</th>
+              </tr>
+            </thead>
+            <tbody>
+              {months.map(m=> (
+                <tr key={m}>
+                  <td>{m}</td>
+                  <td className="num-cell">{formatMillion((revenueResult.monthly_one_time_totals||{})[m]||0)}</td>
+                  <td className="num-cell">{formatMillion((revenueResult.monthly_recurring_totals||{})[m]||0)}</td>
+                  <td className="num-cell">{formatMillion((revenueResult.monthly_totals||{})[m]||0)}</td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr>
+                <td><b>{fiscalYear || 'Year Total'}</b></td>
+                <td className="num-cell">{formatMillion(sumObj(revenueResult.monthly_one_time_totals||{}))}</td>
+                <td className="num-cell">{formatMillion(sumObj(revenueResult.monthly_recurring_totals||{}))}</td>
+                <td className="num-cell">{formatMillion(revenueResult.total_revenue||0)}</td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+
+        {/* Opex Summary */}
+        <div className="section" style={{marginTop:40}}>
+          <h3 className="section-title">Opex Summary (₹ in Millions)</h3>
+          {(revenueResult.opex_items && revenueResult.opex_items.length>0) ? (
+            <div className="table-wrapper">
+              <table>
                 <thead>
                   <tr>
-                    <th>Month</th>
-                    <th>One-Time Revenue</th>
-                    <th>Recurring Revenue</th>
-                    <th>Total Revenue</th>
+                    <th>Opex Item</th>
+                    {months.map(m=> <th key={m}>{m}</th>)}
+                    <th>{fiscalYear || 'Year Total'}</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {FISCAL_MONTHS.map(m=> (
-                    <tr key={m}>
-                      <td>{m}</td>
-                      <td className='num-cell'>{formatMillion(revenueResult.monthly_one_time_totals[m])}</td>
-                      <td className='num-cell'>{formatMillion(revenueResult.monthly_recurring_totals[m])}</td>
-                      <td className='num-cell'>{formatMillion(revenueResult.monthly_totals[m])}</td>
+                  {revenueResult.opex_items.map((it,i)=>(
+                    <tr key={i}>
+                      <td>{it.name}</td>
+                      {months.map(m=> <td className="num-cell" key={m}>{formatMillion(it.monthly?.[m]||0)}</td>)}
+                      <td className="num-cell">{formatMillion(it.total||0)}</td>
                     </tr>
                   ))}
                 </tbody>
                 <tfoot>
                   <tr>
-                    <td><b>{fiscalYear || 'Year Total'}</b></td>
-                    <td className='num-cell'>{formatMillion(Object.values(revenueResult.monthly_one_time_totals).reduce((a,b)=> a+b,0))}</td>
-                    <td className='num-cell'>{formatMillion(Object.values(revenueResult.monthly_recurring_totals).reduce((a,b)=> a+b,0))}</td>
-                    <td className='num-cell'>{formatMillion(revenueResult.total_revenue)}</td>
+                    <td><b>Total Opex</b></td>
+                    {months.map(m=> <td className="num-cell" key={m}>{formatMillion((revenueResult.monthly_opex_totals||{})[m]||0)}</td>)}
+                    <td className="num-cell"><b>{formatMillion(revenueResult.total_opex||0)}</b></td>
                   </tr>
                 </tfoot>
               </table>
-              {/* Opex summary */}
-              <div style={{marginTop:40}}>
-                <h3>Opex Summary (₹ in Millions)</h3>
-                {revenueResult.opex_items && revenueResult.opex_items.length>0 ? (
-                  <div style={{overflowX:'auto'}}>
-                    <table border={1} cellPadding={4} style={{borderCollapse:'collapse'}}>
-                      <thead>
-                        <tr>
-                          <th>Opex Item</th>
-                          {FISCAL_MONTHS.map(m=> <th key={m}>{m}</th>)}
-                          <th>{fiscalYear || 'Year Total'}</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {revenueResult.opex_items.map((it,i)=>(
-                          <tr key={i}>
-                            <td>{it.name}</td>
-                            {FISCAL_MONTHS.map(m=> <td className='num-cell' key={m}>{formatMillion(it.monthly[m]||0)}</td>)}
-                            <td className='num-cell'>{formatMillion(it.total||0)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                      <tfoot>
-                        <tr>
-                          <td><b>Total Opex</b></td>
-                          {FISCAL_MONTHS.map(m=> <td className='num-cell' key={m}>{formatMillion((revenueResult.monthly_opex_totals||{})[m]||0)}</td>)}
-                          <td className='num-cell'><b>{formatMillion(revenueResult.total_opex||0)}</b></td>
-                        </tr>
-                      </tfoot>
-                    </table>
-                  </div>
-                ) : (<div style={{fontSize:12, color:'#666'}}>No opex items defined.</div>)}
-              </div>
-              {/* P&L Summary */}
-              <div style={{marginTop:50}}>
-                <h3>Profit & Loss Summary</h3>
-                {(() => {
-                  const months = FISCAL_MONTHS;
-                  const oneTime = revenueResult.monthly_one_time_totals || {};
-                  const recurring = revenueResult.monthly_recurring_totals || {};
-                  const passthrough = {}; // placeholder zeros
-                  // Direct Opex is simply all opex items currently (user no longer needs to add provision/penalties as items)
-                  const allOpexItems = revenueResult.opex_items || [];
-                  const directOpexItems = allOpexItems; // use all defined items
-                  const directOpexTotals = {};
-                  months.forEach(m=> { directOpexTotals[m] = directOpexItems.reduce((a,it)=> a + (it.monthly[m]||0),0); });
-                  // Provision & penalties derived from percentages (clamp base <0 to 0)
-                  const provDD = {}; // based on Gross
-                  const SCALE = 1_000_000; // display in millions
-                  const fmt = (v, decimals=1) => (Number(v||0)/SCALE).toFixed(decimals);
-                  const fmtParens = (v, decimals=1, force=false) => {
-                    const num = Number(v||0);
-                    const scaled = Math.abs(num)/SCALE;
-                    if(force || num<0) return `(${scaled.toFixed(decimals)})`;
-                    return scaled.toFixed(decimals);
-                  };
-                  // Pre-compute row structures
-                  const gross = {}; const net = {}; const operMargin = {}; const cumOperMargin = {}; const operMarginPct = {};
-                  const customerPenalty = {}; const vendorPenalty = {}; const totalPenalty = {}; const operMarginAfterPenalty = {}; const cumOperMarginAfterPenalty = {}; const operMarginPctAfterPenalty = {};
-                  let running = 0;
-                  let runningAfter = 0;
-                  months.forEach(m => {
-                    gross[m] = (oneTime[m]||0) + (recurring[m]||0) + (passthrough[m]||0);
-                    // Provision % of gross (base not negative)
-                    const baseGross = Math.max(gross[m],0);
-                    provDD[m] = baseGross * (provisionPct/100);
-                    net[m] = gross[m] - provDD[m];
-                    operMargin[m] = net[m] - (directOpexTotals[m]||0); // excludes penalties
-                    running += operMargin[m];
-                    cumOperMargin[m] = running;
-                    operMarginPct[m] = net[m] ? (operMargin[m]/net[m])*100 : 0;
-                    // Penalties from % of net; clamp negative/zero net => 0
-                    const baseNet = net[m] > 0 ? net[m] : 0;
-                    customerPenalty[m] = baseNet * (customerPenaltyPct/100); // cost
-                    vendorPenalty[m] = baseNet * (vendorPenaltyPct/100); // refund (treated positive then subtracted?)
-                    totalPenalty[m] = customerPenalty[m] + vendorPenalty[m];
-                    operMarginAfterPenalty[m] = operMargin[m] - totalPenalty[m];
-                    runningAfter += operMarginAfterPenalty[m];
-                    cumOperMarginAfterPenalty[m] = runningAfter;
-                    operMarginPctAfterPenalty[m] = net[m]? (operMarginAfterPenalty[m]/net[m])*100 : 0;
-                  });
-                  const sum = (obj) => months.reduce((a,m)=> a + (obj[m]||0),0);
-                  const yearTotals = {
-                    oneTime: sum(oneTime),
-                    recurring: sum(recurring),
-                    passthrough: sum(passthrough),
-                    gross: sum(gross),
-                    provDD: sum(provDD),
-                    net: sum(net),
-                    opex: sum(directOpexTotals),
-                    operMargin: sum(operMargin),
-                    cumOperMargin: sum(cumOperMargin), // last value more meaningful
-                    operMarginPct: (sum(net)? (sum(operMargin)/sum(net))*100 : 0),
-                    customerPenalty: sum(customerPenalty),
-                    vendorPenalty: sum(vendorPenalty),
-                    totalPenalty: sum(totalPenalty),
-                    operMarginAfterPenalty: sum(operMarginAfterPenalty),
-                    cumOperMarginAfterPenalty: sum(cumOperMarginAfterPenalty),
-                    operMarginPctAfterPenalty: (sum(net)? (sum(operMarginAfterPenalty)/sum(net))*100 : 0)
-                  };
-                  return (
-                    <div style={{overflowX:'auto'}}>
-                      <table border={1} cellPadding={4} style={{borderCollapse:'collapse', minWidth:'85%'}}>
-                        <thead>
-                          <tr>
-                            <th>Line Item</th>
-                            {months.map(m=> <th key={m}>{m}</th>)}
-                            <th>{fiscalYear || 'Year Total'}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          <tr><td>One-time Revenue</td>{months.map(m=> <td className='num-cell' key={m}>{fmt(oneTime[m])}</td>)}<td className='num-cell'>{fmt(yearTotals.oneTime)}</td></tr>
-                          <tr><td>Recurring Revenue</td>{months.map(m=> <td className='num-cell' key={m}>{fmt(recurring[m])}</td>)}<td className='num-cell'>{fmt(yearTotals.recurring)}</td></tr>
-                          <tr><td>Passthrough Revenue</td>{months.map(m=> <td className='num-cell' key={m}>{fmt(passthrough[m])}</td>)}<td className='num-cell'>{fmt(yearTotals.passthrough)}</td></tr>
-                          <tr style={{background:'#f5f5f5'}}><td><b>Gross Revenue (Millions)</b></td>{months.map(m=> <td className='num-cell' key={m}>{fmt(gross[m])}</td>)}<td className='num-cell'><b>{fmt(yearTotals.gross)}</b></td></tr>
-                          <tr><td>Provision for Doubtful Debts</td>{months.map(m=> <td className='num-cell' key={m}>{fmt(provDD[m])}</td>)}<td className='num-cell'>{fmt(yearTotals.provDD)}</td></tr>
-                          <tr style={{background:'#eef'}}><td><b>Net Revenue (Millions)</b></td>{months.map(m=> <td className='num-cell' key={m}>{fmt(net[m])}</td>)}<td className='num-cell'><b>{fmt(yearTotals.net)}</b></td></tr>
-                          <tr><td colSpan={months.length+2} style={{background:'#ddd', fontWeight:'bold'}}>Direct Opex</td></tr>
-                          {directOpexItems.map((it,i)=> (
-                            <tr key={'pl-opx-'+i}>
-                              <td style={{paddingLeft:20}}>{it.name}</td>
-                              {months.map(m=> <td className='num-cell' key={m}>{fmtParens(it.monthly[m],1,true)}</td>)}
-                              <td className='num-cell'>{fmtParens(it.total,1,true)}</td>
-                            </tr>
-                          ))}
-                          <tr style={{background:'#f5f5f5'}}><td><b>Grand Total Direct Opex (Millions)</b></td>{months.map(m=> <td className='num-cell' key={m}>{fmtParens(directOpexTotals[m],1,true)}</td>)}<td className='num-cell'><b>{fmtParens(yearTotals.opex,1,true)}</b></td></tr>
-                          <tr style={{background:'#e8ffe8'}}><td><b>Operating Margin (Millions)</b></td>{months.map(m=> <td className='num-cell' key={m}>{fmt(operMargin[m])}</td>)}<td className='num-cell'><b>{fmt(yearTotals.operMargin)}</b></td></tr>
-                          <tr><td>Cum. Operating Margin (Millions)</td>{months.map(m=> <td className='num-cell' key={m}>{fmt(cumOperMargin[m])}</td>)}<td className='num-cell'>{fmt(yearTotals.operMargin)}</td></tr>
-                          <tr><td>Operating Margin %</td>{months.map(m=> <td className='num-cell' key={m}>{fmt(operMarginPct[m],1)}%</td>)}<td className='num-cell'>{fmt(yearTotals.operMarginPct,1)}%</td></tr>
-                          {/* Penalties Section */}
-                          <tr><td colSpan={months.length+2} style={{background:'#ddd', fontWeight:'bold'}}>Penalty</td></tr>
-                          <tr><td style={{paddingLeft:20}}>Customer Penalty</td>{months.map(m=> <td className='num-cell' key={m}>{fmtParens(customerPenalty[m],1,true)}</td>)}<td className='num-cell'>{fmtParens(yearTotals.customerPenalty,1,true)}</td></tr>
-                          <tr><td style={{paddingLeft:20}}>Vendor Penalty</td>{months.map(m=> <td className='num-cell' key={m}>{fmtParens(vendorPenalty[m],1,true)}</td>)}<td className='num-cell'>{fmtParens(yearTotals.vendorPenalty,1,true)}</td></tr>
-                          <tr style={{background:'#f5f5f5'}}><td><b>Total Penalty (Millions)</b></td>{months.map(m=> <td className='num-cell' key={m}>{fmtParens(totalPenalty[m],1,true)}</td>)}<td className='num-cell'><b>{fmtParens(yearTotals.totalPenalty,1,true)}</b></td></tr>
-                          <tr style={{background:'#d8eaff'}}><td><b>Operating Margin (After Penalty) (Millions)</b></td>{months.map(m=> <td className='num-cell' key={m}>{fmt(operMarginAfterPenalty[m])}</td>)}<td className='num-cell'><b>{fmt(yearTotals.operMarginAfterPenalty)}</b></td></tr>
-                          <tr><td>Cum. Operating Margin (After Penalty) (Millions)</td>{months.map(m=> <td className='num-cell' key={m}>{fmt(cumOperMarginAfterPenalty[m])}</td>)}<td className='num-cell'>{fmt(yearTotals.operMarginAfterPenalty)}</td></tr>
-                          <tr><td>Operating Margin % (After Penalty)</td>{months.map(m=> <td className='num-cell' key={m}>{fmt(operMarginPctAfterPenalty[m],1)}%</td>)}<td className='num-cell'>{fmt(yearTotals.operMarginPctAfterPenalty,1)}%</td></tr>
-                        </tbody>
-                      </table>
-                    </div>
-                  );
-                })()}
-              </div>
-              {/* Cashflow Summary */}
-              <div style={{marginTop:50}}>
-                <h3>Cashflow Summary</h3>
-                {(() => {
-                  const months = FISCAL_MONTHS;
-                  // Cash inflows (shifted) from backend
-                  const cashRec = revenueResult.monthly_cash_recurring_inflow || {};
-                  const cashOne = revenueResult.monthly_cash_one_time_inflow || {};
-                  const cashPass = revenueResult.monthly_cash_passthrough_inflow || {};
-                  const cashGross = revenueResult.monthly_cash_gross_inflow || {};
-                  // Provision & penalty timing: align units by converting P&L gross to millions to match cashflow fields
-                  const plGrossRaw = revenueResult.monthly_totals || {}; // unshifted gross revenue (₹)
-                  const plGross = {}; months.forEach(m => { plGross[m] = (plGrossRaw[m] || 0) / 1_000_000; });
-                  const prov = {}; const netInflow = {}; // net after provision
-                  months.forEach(m=> { const base = Math.max(plGross[m]||0,0); prov[m] = base * (provisionPct/100); netInflow[m] = (cashGross[m]||0) - prov[m]; });
-                  // Outflows (shifted per item)
-                  const itemOutList = revenueResult.monthly_cash_outflow_items || [];
-                  const outflowTotals = revenueResult.monthly_cash_outflow_totals || {};
-                  const netOperating = {}; months.forEach(m=> { netOperating[m] = (netInflow[m]||0) - (outflowTotals[m]||0); });
-                  // Penalties base: P&L net revenue (unshifted net after provision) computed from plGross - prov
-                  const penaltyBase = {}; months.forEach(m=> { const base = Math.max((plGross[m]||0) - prov[m], 0); penaltyBase[m] = base; });
-                  const custPen = {}; const vendPen = {}; const totPen = {}; const netOpPost = {}; months.forEach(m=> { const b = penaltyBase[m]; custPen[m] = b * (customerPenaltyPct/100); vendPen[m] = b * (vendorPenaltyPct/100); totPen[m] = custPen[m] + vendPen[m]; netOpPost[m] = netOperating[m] - totPen[m]; });
-                  const fmt = (v, d=1)=> Number(v||0).toFixed(d);
-                  const fmtParens = (v,d=1)=> {
-                    const n = Number(v||0);
-                    return n<0 ? `(${Math.abs(n).toFixed(d)})` : n.toFixed(d);
-                  };
-                  const sum = (obj)=> months.reduce((a,m)=> a + (obj[m]||0),0);
-                  return (
-                    <div style={{overflowX:'auto'}}>
-                      <table border={1} cellPadding={4} style={{borderCollapse:'collapse', minWidth:'85%'}}>
-                        <thead>
-                          <tr>
-                            <th>Line Item</th>
-                            {months.map(m=> <th key={m}>{m}</th>)}
-                            <th>{fiscalYear || 'Year Total'}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          <tr><td>One-time Revenue</td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>{fmt(cashOne[m])}</td>)}<td style={{textAlign:'right'}}>{fmt(sum(cashOne))}</td></tr>
-                          <tr><td>Recurring Revenue</td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>{fmt(cashRec[m])}</td>)}<td style={{textAlign:'right'}}>{fmt(sum(cashRec))}</td></tr>
-                          <tr><td>Passthrough Revenue</td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>{fmt(cashPass[m])}</td>)}<td style={{textAlign:'right'}}>{fmt(sum(cashPass))}</td></tr>
-                          <tr style={{background:'#f5f5f5'}}><td><b>Gross Inflow</b></td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>{fmt(cashGross[m])}</td>)}<td style={{textAlign:'right'}}><b>{fmt(sum(cashGross))}</b></td></tr>
-                          <tr><td>Provision for Doubtful Debts</td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>{fmt(prov[m])}</td>)}<td style={{textAlign:'right'}}>{fmt(sum(prov))}</td></tr>
-                          <tr style={{background:'#eef'}}><td><b>Net Inflow</b></td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>{fmt(netInflow[m])}</td>)}<td style={{textAlign:'right'}}><b>{fmt(sum(netInflow))}</b></td></tr>
-                          <tr><td colSpan={months.length+2} style={{background:'#ddd', fontWeight:'bold'}}>Outflow</td></tr>
-                          {itemOutList.map((it,i)=> (
-                            <tr key={i}>
-                              <td style={{paddingLeft:20}}>{it.name}</td>
-                              {months.map(m=> <td key={m} style={{textAlign:'right'}}>({fmt(it.monthly[m]||0)})</td>)}
-                              <td style={{textAlign:'right'}}>({fmt(it.total||0)})</td>
-                            </tr>
-                          ))}
-                          <tr style={{background:'#f5f5f5'}}><td><b>Grand Total Outflow</b></td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>({fmt(outflowTotals[m])})</td>)}<td style={{textAlign:'right'}}><b>({fmt(sum(outflowTotals))})</b></td></tr>
-                          <tr style={{background:'#e8ffe8'}}><td><b>Net Operating Flow</b></td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>{fmt(netOperating[m])}</td>)}<td style={{textAlign:'right'}}><b>{fmt(sum(netOperating))}</b></td></tr>
-                          <tr><td colSpan={months.length+2} style={{background:'#dbe4f2', fontWeight:'bold'}}>Penalty</td></tr>
-                          <tr><td style={{paddingLeft:20}}>Customer Penalty</td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>({fmt(custPen[m])})</td>)}<td style={{textAlign:'right'}}>({fmt(sum(custPen))})</td></tr>
-                          <tr><td style={{paddingLeft:20}}>Vendor Penalty</td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>({fmt(vendPen[m])})</td>)}<td style={{textAlign:'right'}}>({fmt(sum(vendPen))})</td></tr>
-                          <tr style={{background:'#f5f5f5'}}><td><b>Total Penalty</b></td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>({fmt(totPen[m])})</td>)}<td style={{textAlign:'right'}}><b>({fmt(sum(totPen))})</b></td></tr>
-                          <tr style={{background:'#d8eaff'}}><td><b>Net Operating Flow (Post Penalty)</b></td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>{fmt(netOpPost[m])}</td>)}<td style={{textAlign:'right'}}><b>{fmt(sum(netOpPost))}</b></td></tr>
-                        </tbody>
-                      </table>
-                    </div>
-                  );
-                })()}
-              </div>
             </div>
+          ) : (
+            <div style={{fontSize:12, color:'var(--color-muted)'}}>No opex items defined.</div>
           )}
         </div>
-      )}
+
+        {/* P&L Summary */}
+        <div className="section" style={{marginTop:50}}>
+          <h3 className="section-title">Profit & Loss Summary (₹ in Millions)</h3>
+          <div className="table-wrapper">
+            <table>
+              <thead>
+                <tr>
+                  <th>Line Item</th>
+                  {months.map(m=> <th key={m}>{m}</th>)}
+                  <th>{fiscalYear || 'Year Total'}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td>One-time Revenue</td>{months.map(m=> <td className="num-cell" key={m}>{formatMillion(oneTime[m]||0)}</td>)}<td className="num-cell">{formatMillion(sumObj(oneTime))}</td></tr>
+                <tr><td>Recurring Revenue</td>{months.map(m=> <td className="num-cell" key={m}>{formatMillion(recurring[m]||0)}</td>)}<td className="num-cell">{formatMillion(sumObj(recurring))}</td></tr>
+                <tr style={{background:'var(--color-surface)'}}><td><b>Gross Revenue</b></td>{months.map(m=> <td className="num-cell" key={m}><b>{formatMillion(gross[m]||0)}</b></td>)}<td className="num-cell"><b>{formatMillion(sumObj(gross))}</b></td></tr>
+                <tr><td>Provision for Doubtful Debts</td>{months.map(m=> <td className="num-cell" key={m}>{formatMillion(provDD[m]||0)}</td>)}<td className="num-cell">{formatMillion(sumObj(provDD))}</td></tr>
+                <tr style={{background:'var(--color-surface)'}}><td><b>Net Revenue</b></td>{months.map(m=> <td className="num-cell" key={m}><b>{formatMillion(net[m]||0)}</b></td>)}<td className="num-cell"><b>{formatMillion(sumObj(net))}</b></td></tr>
+                <tr><td colSpan={months.length+2} style={{background:'var(--color-border)', fontWeight:'bold'}}>Direct Opex</td></tr>
+                {opexItemsRes.map((it,i)=> (
+                  <tr key={`pl-opx-${i}`}>
+                    <td style={{paddingLeft:20}}>{it.name}</td>
+                    {months.map(m=> <td className="num-cell" key={m}>{formatMillion(it.monthly?.[m]||0)}</td>)}
+                    <td className="num-cell">{formatMillion(it.total||0)}</td>
+                  </tr>
+                ))}
+                <tr style={{background:'var(--color-surface)'}}><td><b>Grand Total Direct Opex</b></td>{months.map(m=> <td className="num-cell" key={m}><b>{formatMillion(directOpexTotals[m]||0)}</b></td>)}<td className="num-cell"><b>{formatMillion(sumObj(directOpexTotals))}</b></td></tr>
+                <tr style={{background:'var(--color-success-bg)'}}><td><b>Operating Margin</b></td>{months.map(m=> <td className="num-cell" key={m}><b>{formatMillion(operMargin[m]||0)}</b></td>)}<td className="num-cell"><b>{formatMillion(sumObj(operMargin))}</b></td></tr>
+                <tr><td colSpan={months.length+2} style={{background:'var(--color-border)', fontWeight:'bold'}}>Penalty</td></tr>
+                <tr><td style={{paddingLeft:20}}>Customer Penalty</td>{months.map(m=> <td className="num-cell" key={m}>{formatMillion(customerPenalty[m]||0)}</td>)}<td className="num-cell">{formatMillion(sumObj(customerPenalty))}</td></tr>
+                <tr><td style={{paddingLeft:20}}>Vendor Penalty</td>{months.map(m=> <td className="num-cell" key={m}>{formatMillion(vendorPenalty[m]||0)}</td>)}<td className="num-cell">{formatMillion(sumObj(vendorPenalty))}</td></tr>
+                <tr style={{background:'var(--color-surface)'}}><td><b>Total Penalty</b></td>{months.map(m=> <td className="num-cell" key={m}><b>{formatMillion(totalPenalty[m]||0)}</b></td>)}<td className="num-cell"><b>{formatMillion(sumObj(totalPenalty))}</b></td></tr>
+                <tr style={{background:'var(--color-surface)'}}><td><b>Operating Margin (After Penalty)</b></td>{months.map(m=> <td className="num-cell" key={m}><b>{formatMillion(operMarginAfterPenalty[m]||0)}</b></td>)}<td className="num-cell"><b>{formatMillion(sumObj(operMarginAfterPenalty))}</b></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {/* Cashflow Summary */}
+        <div className="section" style={{marginTop:50}}>
+          <h3 className="section-title">Cashflow Summary (₹ in Millions)</h3>
+          <div className="table-wrapper">
+            <table>
+              <thead>
+                <tr>
+                  <th>Line Item</th>
+                  {months.map(m=> <th key={m}>{m}</th>)}
+                  <th>{fiscalYear || 'Year Total'}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td>One-time Inflow</td>{months.map(m=> <td key={m} className="num-cell">{fmt1(cashOne[m])}</td>)}<td className="num-cell">{fmt1(sumObj(cashOne))}</td></tr>
+                <tr><td>Recurring Inflow</td>{months.map(m=> <td key={m} className="num-cell">{fmt1(cashRec[m])}</td>)}<td className="num-cell">{fmt1(sumObj(cashRec))}</td></tr>
+                <tr><td>Passthrough Inflow</td>{months.map(m=> <td key={m} className="num-cell">{fmt1(cashPass[m])}</td>)}<td className="num-cell">{fmt1(sumObj(cashPass))}</td></tr>
+                <tr style={{background:'var(--color-surface)'}}><td><b>Gross Inflow</b></td>{months.map(m=> <td key={m} className="num-cell"><b>{fmt1(cashGross[m])}</b></td>)}<td className="num-cell"><b>{fmt1(sumObj(cashGross))}</b></td></tr>
+                <tr><td>Provision for Doubtful Debts</td>{months.map(m=> <td key={m} className="num-cell">{fmt1(cfProv[m])}</td>)}<td className="num-cell">{fmt1(sumObj(cfProv))}</td></tr>
+                <tr style={{background:'var(--color-surface)'}}><td><b>Net Inflow</b></td>{months.map(m=> <td key={m} className="num-cell"><b>{fmt1(cfNetInflow[m])}</b></td>)}<td className="num-cell"><b>{fmt1(sumObj(cfNetInflow))}</b></td></tr>
+                <tr><td colSpan={months.length+2} style={{background:'var(--color-border)', fontWeight:'bold'}}>Outflow</td></tr>
+                {itemOutList.map((it,i)=> (
+                  <tr key={i}>
+                    <td style={{paddingLeft:20}}>{it.name}</td>
+                    {months.map(m=> <td key={m} className="num-cell">{fmtParens1(-(it.monthly?.[m]||0))}</td>)}
+                    <td className="num-cell">{fmtParens1(-(it.total||0))}</td>
+                  </tr>
+                ))}
+                <tr style={{background:'var(--color-surface)'}}><td><b>Grand Total Outflow</b></td>{months.map(m=> <td key={m} className="num-cell"><b>{fmtParens1(-(outflowTotals[m]||0))}</b></td>)}<td className="num-cell"><b>{fmtParens1(-sumObj(outflowTotals))}</b></td></tr>
+                <tr style={{background:'var(--color-success-bg)'}}><td><b>Net Operating Flow</b></td>{months.map(m=> <td key={m} className="num-cell"><b>{fmt1(cfNetOperating[m])}</b></td>)}<td className="num-cell"><b>{fmt1(sumObj(cfNetOperating))}</b></td></tr>
+                <tr><td colSpan={months.length+2} style={{background:'var(--color-border)', fontWeight:'bold'}}>Penalty</td></tr>
+                <tr><td style={{paddingLeft:20}}>Customer Penalty</td>{months.map(m=> <td key={m} className="num-cell">{fmtParens1(-(cfCustPen[m]||0))}</td>)}<td className="num-cell">{fmtParens1(-sumObj(cfCustPen))}</td></tr>
+                <tr><td style={{paddingLeft:20}}>Vendor Penalty</td>{months.map(m=> <td key={m} className="num-cell">{fmtParens1(-(cfVendPen[m]||0))}</td>)}<td className="num-cell">{fmtParens1(-sumObj(cfVendPen))}</td></tr>
+                <tr style={{background:'var(--color-surface)'}}><td><b>Total Penalty</b></td>{months.map(m=> <td key={m} className="num-cell"><b>{fmtParens1(-(cfTotPen[m]||0))}</b></td>)}<td className="num-cell"><b>{fmtParens1(-sumObj(cfTotPen))}</b></td></tr>
+                <tr style={{background:'var(--color-surface)'}}><td><b>Net Operating Flow (Post Penalty)</b></td>{months.map(m=> <td key={m} className="num-cell"><b>{fmt1(cfNetPost[m])}</b></td>)}<td className="num-cell"><b>{fmt1(sumObj(cfNetPost))}</b></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  })()}
       {revenueResult && revenueResult.capex_items && revenueResult.capex_items.length>0 && (
-        <div style={{marginTop:50}}>
-          <h3>CAPEX Summary (Recognition) (₹ in Millions)</h3>
-          <div style={{overflowX:'auto'}}>
-            <table border={1} cellPadding={4} style={{borderCollapse:'collapse'}}>
+        <div className="panel" style={{marginTop:50}}>
+          <h3 className="section-title">CAPEX Summary (Recognition) (₹ in Millions)</h3>
+          <div className="table-wrapper">
+            <table>
               <thead>
                 <tr>
                   <th>CAPEX Item</th>
@@ -1484,86 +2440,170 @@ function VolumeDesignFlow() {
                 {revenueResult.capex_items.map((it,i)=>(
                   <tr key={'cx-'+i}>
                     <td>{it.name}</td>
-                    {FISCAL_MONTHS.map(m=> <td key={m} style={{textAlign:'right'}}>{formatMillion(it.monthly[m]||0)}</td>)}
-                    <td style={{textAlign:'right'}}>{formatMillion(it.total||0)}</td>
+                    {FISCAL_MONTHS.map(m=> <td key={m} className="num-cell">{formatMillion(it.monthly?.[m]||0)}</td>)}
+                    <td className="num-cell">{formatMillion(it.total||0)}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-          <h4 style={{marginTop:30}}>CAPEX Cash (After Offsets) & Net Funding (₹ in Millions)</h4>
-          {(() => {
-            const months = FISCAL_MONTHS;
-            const netOp = revenueResult.monthly_cash_net_operating || {};
-            const netCash = revenueResult.monthly_net_cashflow || {};
-            const cumNet = revenueResult.monthly_cum_net_cashflow || {};
-            const peakFunding = revenueResult.peak_funding || 0;
-            const sum = (obj)=> months.reduce((a,m)=> a + (obj[m]||0),0);
-            // Group CAPEX items by group header and sum their monthly values
-            const capexItems = revenueResult.capex_items || [];
-            const groupHeaders = [
-              'First Time Inventory',
-              'First Time Capex',
-              'Replacement Inventory',
-              'Replacement Capex',
-              'Capex People',
-              'ROW Deposit',
-              'Deposit Refund'
-            ];
-            const capexGroupMonthly = {};
-            groupHeaders.forEach(group => {
-              capexGroupMonthly[group] = { total: 0 };
-              months.forEach(m => {
-                capexGroupMonthly[group][m] = 0;
-              });
-            });
-            capexItems.forEach(item => {
-              if (groupHeaders.includes(item.group)) {
-                months.forEach(m => {
-                  capexGroupMonthly[item.group][m] += item.monthly[m] || 0;
-                });
-                capexGroupMonthly[item.group].total += item.total || 0;
-              }
-            });
-            return (
-              <div style={{overflowX:'auto'}}>
-                <table border={1} cellPadding={4} style={{borderCollapse:'collapse', minWidth:'85%'}}>
+
+          {capexGroupSummary && (
+            <>
+              <h4 style={{marginTop:30}}>CAPEX Cash (After Offsets) & Net Funding (₹ in Millions)</h4>
+              <div className="table-wrapper">
+                <table>
                   <thead>
                     <tr>
                       <th>Line Item</th>
-                      {months.map(m=> <th key={m}>{m}</th>)}
+                      {capexGroupSummary.months.map(m=> <th key={m}>{m}</th>)}
                       <th>{fiscalYear || 'Year Total'}</th>
                     </tr>
                   </thead>
                   <tbody>
-                    <tr><td>Net Operating Flow</td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>{formatMillion(netOp[m]||0)}</td>)}<td style={{textAlign:'right'}}>{formatMillion(sum(netOp))}</td></tr>
-                    {groupHeaders.map(group => (
-                      <tr key={group}><td>{group}</td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>{formatMillion(capexGroupMonthly[group][m])}</td>)}<td style={{textAlign:'right'}}>{formatMillion(capexGroupMonthly[group].total)}</td></tr>
+                    <tr>
+                      <td>Net Operating Flow</td>
+                      {capexGroupSummary.months.map(m=> <td key={m} className="num-cell">{formatMillion(capexGroupSummary.netOp[m]||0)}</td>)}
+                      <td className="num-cell">{formatMillion(capexGroupSummary.sum(capexGroupSummary.netOp))}</td>
+                    </tr>
+                    {capexGroupSummary.groupHeaders.map(group => (
+                      <tr key={group}>
+                        <td>{group}</td>
+                        {capexGroupSummary.months.map(m=> <td key={m} className="num-cell">{formatMillion(capexGroupSummary.capexGroupMonthly[group][m]||0)}</td>)}
+                        <td className="num-cell">{formatMillion(capexGroupSummary.capexGroupMonthly[group].total||0)}</td>
+                      </tr>
                     ))}
-                    <tr style={{background:'#e8ffe8'}}><td><b>Net Cashflow</b></td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>{formatMillion(netCash[m]||0)}</td>)}<td style={{textAlign:'right'}}><b>{formatMillion(sum(netCash))}</b></td></tr>
-                    <tr><td>Cumulative Net Cashflow</td>{months.map(m=> <td key={m} style={{textAlign:'right'}}>{formatMillion(cumNet[m]||0)}</td>)}<td style={{textAlign:'right'}}>{formatMillion(cumNet[months[months.length-1]]||0)}</td></tr>
-                    <tr style={{background:'#f5f5f5'}}><td><b>Peak Funding (Most Negative Cum)</b></td><td colSpan={months.length} style={{textAlign:'center'}}>{formatMillion(peakFunding)}</td><td></td></tr>
+                    <tr style={{background:'var(--color-success-bg)'}}>
+                      <td><b>Net Cashflow</b></td>
+                      {capexGroupSummary.months.map(m=> <td key={m} className="num-cell">{formatMillion(capexGroupSummary.netCash[m]||0)}</td>)}
+                      <td className="num-cell"><b>{formatMillion(capexGroupSummary.sum(capexGroupSummary.netCash))}</b></td>
+                    </tr>
+                    <tr>
+                      <td>Cumulative Net Cashflow</td>
+                      {capexGroupSummary.months.map(m=> <td key={m} className="num-cell">{formatMillion(capexGroupSummary.cumNet[m]||0)}</td>)}
+                      <td className="num-cell">{formatMillion(capexGroupSummary.cumNet[capexGroupSummary.months[capexGroupSummary.months.length-1]]||0)}</td>
+                    </tr>
+                    <tr style={{background:'var(--color-surface)'}}>
+                      <td><b>Peak Funding (Most Negative Cum)</b></td>
+                      <td colSpan={capexGroupSummary.months.length} style={{textAlign:'center'}}>{formatMillion(capexGroupSummary.peakFunding||0)}</td>
+                      <td />
+                    </tr>
                   </tbody>
                 </table>
               </div>
-            );
-          })()}
+            </>
+          )}
         </div>
       )}
-    </div>
+    </>
   );
 }
 
 export default function App() {
+  const navigate = useNavigate();
   const [health, setHealth] = useState(null);
   const [error, setError] = useState(null);
-  useEffect(()=>{ (async()=>{ try { const h= await fetchHealth(); setHealth(h.status);} catch(e){ setError(e.message);} })();},[]);
+  const [theme, setTheme] = useState('light');
+  const [scrollToFreshVolumes, setScrollToFreshVolumes] = useState(false);
+  
+  useEffect(()=>{ 
+    (async()=>{ 
+      try { 
+        const h= await fetchHealth(); 
+        setHealth(h.status);
+      } catch(e){ 
+        setError(e.message);
+      } 
+    })();
+    
+    // Load saved theme
+    const saved = localStorage.getItem('theme') || 'light';
+    setTheme(saved);
+    document.documentElement.setAttribute('data-theme', saved);
+    document.body.setAttribute('data-theme', saved);
+  },[]);
+  
+  const toggleTheme = () => {
+    const newTheme = theme === 'dark' ? 'light' : 'dark';
+    setTheme(newTheme);
+    document.documentElement.setAttribute('data-theme', newTheme);
+    document.body.setAttribute('data-theme', newTheme);
+    localStorage.setItem('theme', newTheme);
+  };
+
+  const handleFreshVolumesClick = () => {
+    // This function is just a wrapper - the actual implementation is in VolumeDesignFlow
+    // Navigate to fresh volumes page
+    navigate('/fresh-volumes');
+  };
+
+  const handleSaveAllToDatabase = async () => {
+    try {
+      const LOBS = ['FTTH','Small Cell','SDU','Dark Fiber','OHFC','Active','Co Build'];
+      const lobsToSave = [];
+      
+      for(const lob of LOBS){
+        try {
+          const saved = await loadLobData(lob);
+          if(saved && (saved.combos || saved.volumes) && (saved.combos?.length > 0 || saved.volumes?.length > 0)){
+            lobsToSave.push({
+              lob: lob,
+              fiscal_year: saved.fiscal_year || saved.year || saved.fy || 'FY25-26',
+              data: saved
+            });
+          }
+        } catch(err) {
+          console.warn(`Failed to load ${lob}:`, err);
+        }
+      }
+      
+      if(lobsToSave.length === 0){
+        alert('No LOB data found to save. Please create and save data for at least one LOB first.');
+        return;
+      }
+      
+      const response = await fetch('/api/lob/save-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lobs: lobsToSave })
+      });
+      
+      if(!response.ok){
+        const error = await response.json();
+        throw new Error(error.detail || 'Failed to save all LOBs');
+      }
+      
+      const result = await response.json();
+      let message = result.message || `Successfully saved ${result.saved_count || result.saved.length} LOB(s)!`;
+      if(result.pg_errors && result.pg_errors.length > 0){
+        message += '\n\n' + (result.pg_errors.length === 1 ? result.pg_errors[0] : 'PostgreSQL save failed. Data saved to local storage only.');
+        message += '\n\nTo enable PostgreSQL, please:';
+        message += '\n1. Create a .env file in the project root';
+        message += '\n2. Add: DB_PASSWORD=your_postgres_password';
+        message += '\n3. Restart the backend server';
+      }
+      alert(message);
+    } catch(err) {
+      alert('Failed to save all LOBs: ' + (err.message || err));
+      console.error(err);
+    }
+  };
+  
   return (
-    <div style={{fontFamily:'sans-serif', padding:20}}>
-      <h1>Fresh Budget App</h1>
-      <div style={{display:'flex', gap:12, alignItems:'center'}}>
-        <div>Backend health: {health || '...'}</div>
-        <button onClick={async()=>{
+    <div className="app-root">
+      <header className="app-header">
+        <div className="app-header__titles">
+          <p className="eyebrow">CLOUDEXTEL</p>
+          <h1 className="app-title">CloudExtel Fresh Budget App</h1>
+          <p className="app-subtitle">Multi-year LOB modeling workspace</p>
+        </div>
+        <div className="header-actions">
+          {health === 'ok' && (
+            <span className="status-chip status-chip--ok">Backend ok</span>
+          )}
+          <button className="header-button" onClick={handleSaveAllToDatabase}>Save All to Database</button>
+          <button className="header-button" onClick={handleFreshVolumesClick}>Fresh Monthly Volumes</button>
+          <button className="header-button" onClick={async()=>{
           try{
             // Consolidated export for all known LOBs
             const LOBS = ['FTTH','Small Cell','SDU','Dark Fiber','OHFC','Active','Co Build'];
@@ -1574,9 +2614,24 @@ export default function App() {
               try{
                 // Try to load saved snapshot first
                 const saved = await loadLobData(lob);
+                // Skip if no saved data or insufficient data for calculation
+                if(!saved || (!saved.combos && !saved.volumes) || (saved.combos && saved.combos.length === 0) || (saved.volumes && saved.volumes.length === 0)){
+                  // Create empty sheet with message
+                  const ws = window.XLSX.utils.aoa_to_sheet([['No data available for', lob, '- Please create and save data for this LOB first.']]);
+                  window.XLSX.utils.book_append_sheet(wb, ws, lob.substring(0,31));
+                  continue;
+                }
                 // Build payload with sensible defaults so backend doesn't reject missing required fields
                 const defaultFiscal = (saved && (saved.fiscal_year||saved.year||saved.fy)) || 'FY25-26';
-                const payload = { lob, fiscal_year: defaultFiscal, volumes: (saved && (saved.combos || saved.volumes)) || [], rates: (saved && saved.rates) || [] };
+                const volumes = (saved && (saved.combos || saved.volumes)) || [];
+                const rates = (saved && saved.rates) || [];
+                // Skip if no volumes or rates
+                if(volumes.length === 0 || rates.length === 0){
+                  const ws = window.XLSX.utils.aoa_to_sheet([['Incomplete data for', lob, '- Missing volumes or rates.']]);
+                  window.XLSX.utils.book_append_sheet(wb, ws, lob.substring(0,31));
+                  continue;
+                }
+                const payload = { lob, fiscal_year: defaultFiscal, volumes, rates };
                 // Request revenue calculation from backend (returns full P&L structure)
                 const rev = await calculateRevenue(lob, payload);
                 // Build a simple 2D array for P&L summary similar to UI table
@@ -1617,9 +2672,15 @@ export default function App() {
             URL.revokeObjectURL(url);
           }catch(e){ console.error(e); alert('Export failed: '+ (e.message||e)); }
         }}>Download Consolidated P&L</button>
+          <button className="theme-toggle" onClick={toggleTheme}>
+            {theme === 'dark' ? '☀️' : '🌙'} {theme === 'dark' ? 'Light' : 'Dark'} theme
+          </button>
       </div>
-      {error && <div style={{color:'red'}}>Error: {error}</div>}
-      <VolumeDesignFlow />
+      </header>
+      {error && <div className="alert alert--error">Error: {error}</div>}
+      <main className="app-main">
+        <VolumeDesignFlow scrollToFreshVolumes={scrollToFreshVolumes} onFreshVolumesClick={handleFreshVolumesClick} />
+      </main>
     </div>
   );
 }

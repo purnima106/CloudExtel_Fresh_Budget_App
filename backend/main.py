@@ -6,6 +6,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import os
 import json
+from psycopg2.extras import Json
+
+from backend.db_connection import get_db_connection
 frontend_dist_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../frontend/dist'))
 
 app = FastAPI(title="Fresh Budget API", version="0.1.0")
@@ -52,25 +55,62 @@ def save_lob_snapshot(lob: str, fiscal_year: str | None, data_json: str):
         conn.close()
 
 def load_lob_snapshot(lob: str, fiscal_year: str | None = None):
-    conn = sqlite3.connect(DB_FILE)
-    conn.row_factory = sqlite3.Row
+    """Load a LOB snapshot from database. Returns None if not found, raises exception on error."""
     try:
+        # Ensure database exists and is initialized
+        _ensure_db()
+        conn = sqlite3.connect(DB_FILE)
+        conn.row_factory = sqlite3.Row
+        try:
+            cur = conn.cursor()
+            if fiscal_year:
+                cur.execute('SELECT data, updated_at FROM lob_snapshots WHERE lob=? AND fiscal_year IS ?', (lob, fiscal_year))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                return {'data': row['data'], 'updated_at': row['updated_at']}
+            else:
+                # return latest snapshot for lob (by updated_at)
+                cur.execute('SELECT data, updated_at FROM lob_snapshots WHERE lob=? ORDER BY updated_at DESC LIMIT 1', (lob,))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                return {'data': row['data'], 'updated_at': row['updated_at']}
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        # Log the error and return None (will be treated as "not found")
+        # This handles cases where database doesn't exist or is corrupted
+        print(f"Database error loading LOB '{lob}': {e}")
+        return None
+    except Exception as e:
+        # Catch any other unexpected errors
+        print(f"Unexpected error loading LOB '{lob}': {e}")
+        return None
+
+
+def save_calculation_run(payload: dict, result: dict, lob: str, fiscal_year: str):
+    """
+    Store each revenue calculation into Postgres for audit/history.
+    """
+    try:
+        conn = get_db_connection()
         cur = conn.cursor()
-        if fiscal_year:
-            cur.execute('SELECT data, updated_at FROM lob_snapshots WHERE lob=? AND fiscal_year IS ?', (lob, fiscal_year))
-            row = cur.fetchone()
-            if not row:
-                return None
-            return {'data': row['data'], 'updated_at': row['updated_at']}
-        else:
-            # return latest snapshot for lob (by updated_at)
-            cur.execute('SELECT data, updated_at FROM lob_snapshots WHERE lob=? ORDER BY updated_at DESC LIMIT 1', (lob,))
-            row = cur.fetchone()
-            if not row:
-                return None
-            return {'data': row['data'], 'updated_at': row['updated_at']}
+        cur.execute(
+            '''
+            INSERT INTO calculation_runs (lob, fiscal_year, input_payload, result_data)
+            VALUES (%s, %s, %s, %s)
+            ''',
+            (lob, fiscal_year, Json(payload), Json(result)),
+        )
+        conn.commit()
+    except Exception as exc:
+        print(f"Failed to persist calculation run ({lob}/{fiscal_year}): {exc}")
     finally:
-        conn.close()
+        try:
+            conn.close()
+        except NameError:
+            pass
 
 @app.post('/api/lob/save')
 async def api_save_lob(payload: dict = Body(...)):
@@ -89,19 +129,124 @@ async def api_save_lob(payload: dict = Body(...)):
     except Exception as e:
         raise HTTPException(status_code=400, detail=f'Failed to serialize data: {e}')
     save_lob_snapshot(lob, fy, data_json)
+    
+    # Also save to PostgreSQL
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute(
+            '''
+            INSERT INTO lob_snapshots (lob, fiscal_year, data, updated_at)
+            VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+            ON CONFLICT (lob, fiscal_year) 
+            DO UPDATE SET data = EXCLUDED.data, updated_at = CURRENT_TIMESTAMP
+            ''',
+            (lob, fy, data_json)
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"Warning: Failed to save to PostgreSQL: {e}")
+        # Don't fail the request if PostgreSQL save fails
+    
     return {'message': 'saved', 'lob': lob, 'fiscal_year': fy}
+
+@app.post('/api/lob/save-all')
+async def api_save_all_lobs(payload: dict = Body(...)):
+    """Save all LOBs to database. Expects JSON: { lobs: [{ lob, fiscal_year, data }, ...] }"""
+    lobs_data = payload.get('lobs', [])
+    if not lobs_data:
+        raise HTTPException(status_code=400, detail='lobs array is required')
+    
+    saved = []
+    pg_errors = []
+    pg_enabled = True
+    
+    for lob_entry in lobs_data:
+        lob = lob_entry.get('lob')
+        fy = lob_entry.get('fiscal_year')
+        data = lob_entry.get('data')
+        
+        if not lob or data is None:
+            continue
+        
+        try:
+            data_json = json.dumps(data)
+            
+            # Always save to SQLite (legacy/local storage)
+            save_lob_snapshot(lob, fy, data_json)
+            saved.append(lob)
+            
+            # Try to save to PostgreSQL (optional)
+            if pg_enabled:
+                try:
+                    conn = get_db_connection()
+                    cur = conn.cursor()
+                    cur.execute(
+                        '''
+                        INSERT INTO lob_snapshots (lob, fiscal_year, data, updated_at)
+                        VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+                        ON CONFLICT (lob, fiscal_year) 
+                        DO UPDATE SET data = EXCLUDED.data, updated_at = CURRENT_TIMESTAMP
+                        ''',
+                        (lob, fy, data_json)
+                    )
+                    conn.commit()
+                    conn.close()
+                except Exception as e:
+                    # If first PostgreSQL error, disable for remaining LOBs to avoid spam
+                    if len(pg_errors) == 0:
+                        pg_enabled = False
+                    error_msg = str(e)
+                    # Simplify error message
+                    if "password authentication failed" in error_msg:
+                        pg_errors.append("PostgreSQL authentication failed. Please check your .env file with DB_PASSWORD.")
+                    elif "connection" in error_msg.lower():
+                        pg_errors.append("PostgreSQL connection failed. Please ensure PostgreSQL is running and configured.")
+                    else:
+                        pg_errors.append(f"PostgreSQL error: {error_msg[:100]}")
+                
+        except Exception as e:
+            # Only log critical errors that prevent SQLite save
+            print(f"Critical error saving {lob}: {e}")
+    
+    # Build response message
+    message = f'Successfully saved {len(saved)} LOB(s) to local storage'
+    if pg_errors:
+        if len(pg_errors) == 1:
+            message += f'. Note: {pg_errors[0]}'
+        else:
+            message += f'. Note: PostgreSQL save failed ({len(pg_errors)} errors). Please check your database configuration.'
+    
+    return {
+        'message': message,
+        'saved': saved,
+        'saved_count': len(saved),
+        'pg_errors': pg_errors if pg_errors else None
+    }
 
 @app.get('/api/lob/get/{lob_name}')
 async def api_load_lob(lob_name: str, fiscal_year: str | None = None):
     """Load a saved LOB snapshot. Optional query param fiscal_year."""
-    res = load_lob_snapshot(lob_name, fiscal_year)
-    if not res:
-        raise HTTPException(status_code=404, detail='Not found')
     try:
-        data_obj = json.loads(res['data'])
-    except Exception:
-        data_obj = res['data']
-    return {'data': data_obj, 'updated_at': res['updated_at']}
+        res = load_lob_snapshot(lob_name, fiscal_year)
+        if not res:
+            raise HTTPException(status_code=404, detail='Not found')
+        try:
+            data_obj = json.loads(res['data'])
+        except (json.JSONDecodeError, TypeError):
+            # If JSON parsing fails, return the raw data
+            data_obj = res['data']
+        return {'data': data_obj, 'updated_at': res['updated_at']}
+    except HTTPException:
+        # Re-raise HTTP exceptions (like 404)
+        raise
+    except Exception as e:
+        # Catch any unexpected errors and return 500 with details
+        print(f"Error loading LOB '{lob_name}': {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f'Internal server error: {str(e)}')
 
 
 class OpexItem(BaseModel):
@@ -1026,7 +1171,12 @@ async def revenue_calculate(payload: RevenueCalcPayload):
     """
     lob = (getattr(payload, 'lob', None) or 'FTTH')
     handler = LOB_HANDLERS.get(lob, _revenue_calc_core)
-    return handler(payload)
+    result = handler(payload)
+    try:
+        save_calculation_run(payload.dict(), result.dict(), lob, payload.fiscal_year)
+    except Exception as err:
+        print(f"Unable to persist calculation run: {err}")
+    return result
 
 
 def _handler_small_cell(payload: RevenueCalcPayload) -> RevenueCalcResponse:
@@ -1065,20 +1215,6 @@ def _handler_sdu(payload: RevenueCalcPayload) -> RevenueCalcResponse:
     marks the LOB and delegates to the core calculator.
     """
     payload.lob = 'SDU'
-    return _revenue_calc_core(payload)
-
-
-def _handler_dark_fiber(payload: RevenueCalcPayload) -> RevenueCalcResponse:
-    """Dark Fiber revenue logic handler.
-
-    Dark Fiber uses the standard core logic with:
-    - Fresh Recurring: cumulative fresh volume (after offset) * recurring rate
-    - Existing Recurring: base exit volume * recurring rate
-    - Fresh One-Time (P&L): cumulative fresh volume (after offset) * one-time rate / 180
-    - Existing One-Time (P&L): base exit volume * one-time rate / 180
-    - Fresh One-Time Cashflow: fresh volume (non-cumulative, after offset) * one-time rate
-    """
-    payload.lob = 'Dark Fiber'
     return _revenue_calc_core(payload)
 
 

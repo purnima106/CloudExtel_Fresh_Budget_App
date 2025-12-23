@@ -1,5 +1,23 @@
-
+# Core FastAPI framework
 fastapi
-sqlalchemy
-aiosqlite
 fastapi[all]
+
+# ASGI server to run the application (required to start the server)
+uvicorn[standard]
+
+# Excel/CSV file processing (required for Excel file uploads)
+pandas
+openpyxl  # For reading .xlsx files
+
+# HTTP client (used in test files: test_api.py, test_cashflow.py)
+requests
+
+# Note: sqlalchemy and aiosqlite were in original but not used
+# The code uses standard library sqlite3 instead
+# Uncomment if you plan to use SQLAlchemy in the future:
+# sqlalchemy
+# aiosqlite
+
+# PostgreSQL connection helpers
+psycopg2-binary>=2.9.0
+python-dotenv>=1.0.0
