@@ -147,6 +147,13 @@ export default function FreshVolumesPage() {
       };
       
       await saveLob(lob, snapshot);
+      // Persist locally for quick restore on main page
+      try {
+        localStorage.setItem('currentLob', lob);
+        localStorage.setItem(`lobDraft:${lob}`, JSON.stringify(snapshot));
+      } catch (_) {
+        // ignore quota errors
+      }
       alert(`Successfully saved ${lob} fresh volumes!`);
     } catch(err) {
       setError(`Failed to save: ${err.message || err}`);
@@ -188,11 +195,24 @@ export default function FreshVolumesPage() {
                 };
                 
                 await saveLob(lob, snapshot);
+                // Persist locally for quick restore
+                try {
+                  localStorage.setItem('currentLob', lob);
+                  localStorage.setItem(`lobDraft:${lob}`, JSON.stringify(snapshot));
+                } catch (_) {
+                  // ignore
+                }
               } catch (err) {
                 console.error('Auto-save failed:', err);
                 // Still navigate even if save fails
               }
             }
+            // Ensure LOB is remembered even if no data to save
+            try {
+              if (lob) localStorage.setItem('currentLob', lob);
+            } catch (_) {}
+            // Set flag to indicate we're returning from Fresh Volumes
+            sessionStorage.setItem('returningFromFreshVolumes', 'true');
             navigate('/');
           }}>Back to Main</button>
         </div>

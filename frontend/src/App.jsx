@@ -165,8 +165,43 @@ const prevPathnameRef = useRef(location.pathname);
   const openFreshVolumes = useCallback(() => {
     if (lob) {
       localStorage.setItem('currentLob', lob);
+      
+      // IMMEDIATELY save draft to localStorage before navigating (synchronous)
+      try {
+        const draftSnapshot = {
+          fiscal_year: fiscalYear,
+          prior_years: priorYears,
+          lob,
+          combos,
+          rates,
+          formula_recurring: formulaRecurring,
+          formula_one_time: formulaOneTime,
+          base_exit_year: baseExitYear,
+          include_fresh: includeFresh,
+          opex_items: opexItems,
+          opex_rates: opexRates,
+          capex_items: capexItems,
+          capex_rates: capexRates,
+          existing_opex_overrides: existingOpexOverrides,
+          existing_capex_overrides: existingCapexOverrides,
+          provision_pct: provisionPct,
+          customer_penalty_pct: customerPenaltyPct,
+          vendor_penalty_pct: vendorPenaltyPct
+        };
+        localStorage.setItem(`lobDraft:${lob}`, JSON.stringify(draftSnapshot));
+        console.log('Saved draft snapshot before navigating to Fresh Volumes');
+      } catch (e) {
+        console.warn('Failed to save draft before navigation:', e);
+      }
+      
+      // Set a flag in sessionStorage to track that we're navigating to Fresh Volumes
+      // This is more reliable than ref tracking
+      sessionStorage.setItem('navigatingToFreshVolumes', 'true');
     }
+    
     navigate('/fresh-volumes');
+    
+    // Also save to backend in background (non-blocking)
     if (lob && (combos.length > 0 || fiscalYear)) {
       (async () => {
         try {
@@ -229,54 +264,147 @@ const prevPathnameRef = useRef(location.pathname);
     const emptyMonthMap = months.reduce((acc,m)=> { acc[m] = 0; return acc; }, {});
     const getFirst = (aliases, fallback) => {
       for (const a of aliases) {
-        if (rev && rev[a]) return rev[a];
+        if (rev && rev[a]) {
+          // If the value is an object (like monthly totals), check if it's all zeros
+          if (typeof rev[a] === 'object' && rev[a] !== null && !Array.isArray(rev[a])) {
+            const values = Object.values(rev[a]);
+            const allZeros = values.every(v => Number(v) === 0);
+            // If all zeros and we have a fallback with data, prefer the fallback
+            if (allZeros && fallback && typeof fallback === 'object' && !Array.isArray(fallback)) {
+              const fallbackValues = Object.values(fallback);
+              const fallbackHasData = fallbackValues.some(v => Number(v) !== 0);
+              if (fallbackHasData) {
+                console.log(`getFirst: Top-level ${a} is all zeros, using fallback with data`);
+                return fallback;
+              }
+            }
+          }
+          return rev[a];
+        }
       }
       return fallback;
     };
     const sumRows = (field) => {
-      if (!rev?.rows) return null;
-      return months.reduce((acc,m)=>{
-        acc[m] = rev.rows.reduce((s,r)=> s + (r[field]?.[m] || 0), 0);
-        return acc;
-      }, {});
+      if (!rev?.rows || !Array.isArray(rev.rows)) {
+        console.log(`sumRows(${field}): No rows available`);
+        return null;
+      }
+      const result = {};
+      let hasData = false;
+      months.forEach(m => {
+        const sum = rev.rows.reduce((acc, row) => {
+          if (!row[field]) return acc;
+          // Try different month name formats
+          const value = row[field][m] || row[field][m.toUpperCase()] || row[field][m.toLowerCase()] || 
+                       row[field][m.charAt(0).toUpperCase() + m.slice(1).toLowerCase()] || 0;
+          const numValue = Number(value) || 0;
+          if (numValue !== 0) hasData = true;
+          return acc + numValue;
+        }, 0);
+        result[m] = sum;
+      });
+      if (hasData) {
+        console.log(`sumRows(${field}): Aggregated data:`, result);
+      }
+      return hasData ? result : null;
     };
 
     const normalized = { ...(rev || {}) };
-    // Revenue totals
+    // Revenue totals - try top-level first, then aggregate from rows
     normalized.monthly_totals = getFirst(
       ['monthly_totals','monthly_revenue_totals','monthly_total_revenue'],
-      sumRows('monthly_revenue') || emptyMonthMap
+      sumRows('monthly_revenue') || sumRows('revenue') || emptyMonthMap
     );
+    // Try to get one-time and recurring revenue
+    const oneTimeFromRows = sumRows('monthly_one_time_revenue') || sumRows('one_time_revenue');
+    const recurringFromRows = sumRows('monthly_recurring_revenue') || sumRows('recurring_revenue');
+    
+    // Check if top-level values are all zeros
+    const topLevelOneTime = rev?.monthly_one_time_totals;
+    const topLevelRecurring = rev?.monthly_recurring_totals;
+    const topLevelOneTimeAllZeros = topLevelOneTime && typeof topLevelOneTime === 'object' && !Array.isArray(topLevelOneTime) 
+      ? Object.values(topLevelOneTime).every(v => Number(v) === 0)
+      : false;
+    const topLevelRecurringAllZeros = topLevelRecurring && typeof topLevelRecurring === 'object' && !Array.isArray(topLevelRecurring)
+      ? Object.values(topLevelRecurring).every(v => Number(v) === 0)
+      : false;
+    
+    console.log('Revenue aggregation check:', {
+      oneTimeFromRows: oneTimeFromRows ? Object.values(oneTimeFromRows).slice(0, 3) : null,
+      recurringFromRows: recurringFromRows ? Object.values(recurringFromRows).slice(0, 3) : null,
+      topLevel_one_time: topLevelOneTime ? Object.entries(topLevelOneTime).slice(0, 5) : null,
+      topLevel_recurring: topLevelRecurring ? Object.entries(topLevelRecurring).slice(0, 5) : null,
+      topLevel_one_time_all_zeros: topLevelOneTimeAllZeros,
+      topLevel_recurring_all_zeros: topLevelRecurringAllZeros
+    });
+    // If top-level is all zeros and we have no row data, check if we can use monthly_totals as a fallback
+    // But first, try getFirst which should prefer non-zero values
     normalized.monthly_one_time_totals = getFirst(
       ['monthly_one_time_totals','monthly_one_time_revenue_totals','monthly_one_time_revenue'],
-      sumRows('monthly_one_time_revenue') || emptyMonthMap
+      oneTimeFromRows || (topLevelOneTimeAllZeros ? emptyMonthMap : emptyMonthMap)
     );
     normalized.monthly_recurring_totals = getFirst(
       ['monthly_recurring_totals','monthly_recurring_revenue_totals','monthly_recurring_revenue'],
-      sumRows('monthly_recurring_revenue') || emptyMonthMap
+      recurringFromRows || (topLevelRecurringAllZeros ? emptyMonthMap : emptyMonthMap)
     );
+    
+    // If both one-time and recurring are all zeros, but we have monthly_totals with data, 
+    // we might need to split it (but that's a backend issue - for now, just log it)
+    if (normalized.monthly_one_time_totals && normalized.monthly_recurring_totals) {
+      const oneTimeAllZeros = Object.values(normalized.monthly_one_time_totals).every(v => Number(v) === 0);
+      const recurringAllZeros = Object.values(normalized.monthly_recurring_totals).every(v => Number(v) === 0);
+      const monthlyTotalsHasData = normalized.monthly_totals && Object.values(normalized.monthly_totals).some(v => Number(v) !== 0);
+      if (oneTimeAllZeros && recurringAllZeros && monthlyTotalsHasData) {
+        console.warn('WARNING: monthly_one_time_totals and monthly_recurring_totals are all zeros, but monthly_totals has data. Backend may not be calculating the breakdown correctly.');
+      }
+    }
+    console.log('Final normalized revenue totals:', {
+      oneTime: normalized.monthly_one_time_totals ? Object.entries(normalized.monthly_one_time_totals).slice(0, 5) : null,
+      recurring: normalized.monthly_recurring_totals ? Object.entries(normalized.monthly_recurring_totals).slice(0, 5) : null,
+      oneTime_all_zeros: normalized.monthly_one_time_totals && typeof normalized.monthly_one_time_totals === 'object' && !Array.isArray(normalized.monthly_one_time_totals)
+        ? Object.values(normalized.monthly_one_time_totals).every(v => Number(v) === 0)
+        : false,
+      recurring_all_zeros: normalized.monthly_recurring_totals && typeof normalized.monthly_recurring_totals === 'object' && !Array.isArray(normalized.monthly_recurring_totals)
+        ? Object.values(normalized.monthly_recurring_totals).every(v => Number(v) === 0)
+        : false
+    });
     // Opex
     normalized.opex_items = getFirst(['opex_items'], []);
     normalized.monthly_opex_totals = getFirst(['monthly_opex_totals'], emptyMonthMap);
     normalized.total_opex = normalized.total_opex || rev?.total_opex || 0;
 
-    // Cashflow inflows
+    // Cashflow inflows - aggregate from rows if not at top level
+    // Backend returns monthly_cashflow_recurring in rows, so aggregate that first
+    const cashflowRecFromRows = sumRows('monthly_cashflow_recurring');
+    console.log('Cashflow recurring from rows:', cashflowRecFromRows);
     normalized.monthly_cash_recurring_inflow = getFirst(
       ['monthly_cash_recurring_inflow','monthly_recurring_cash_inflow','monthly_cash_recurring'],
-      emptyMonthMap
+      cashflowRecFromRows || sumRows('monthly_cash_recurring') || emptyMonthMap
     );
+    console.log('Final normalized.monthly_cash_recurring_inflow:', normalized.monthly_cash_recurring_inflow);
     normalized.monthly_cash_one_time_inflow = getFirst(
-      ['monthly_cash_one_time_inflow','monthly_one_time_cash_inflow','monthly_cash_one_time'],
-      emptyMonthMap
+      ['monthly_cash_one_time_inflow','monthly_one_time_cash_inflow','monthly_cash_one_time','monthly_cashflow_one_time'],
+      sumRows('monthly_cashflow_one_time') || sumRows('monthly_cash_one_time') || emptyMonthMap
     );
     normalized.monthly_cash_passthrough_inflow = getFirst(
-      ['monthly_cash_passthrough_inflow','monthly_passthrough_cash_inflow','monthly_cash_passthrough'],
-      emptyMonthMap
+      ['monthly_cash_passthrough_inflow','monthly_passthrough_cash_inflow','monthly_cash_passthrough','monthly_cashflow_passthrough'],
+      sumRows('monthly_cashflow_passthrough') || sumRows('monthly_cash_passthrough') || emptyMonthMap
     );
-    normalized.monthly_cash_gross_inflow = getFirst(
-      ['monthly_cash_gross_inflow','monthly_cash_total_inflow','monthly_cash_inflow_totals'],
-      emptyMonthMap
-    );
+    // Calculate gross inflow if not provided
+    if (!normalized.monthly_cash_gross_inflow || Object.values(normalized.monthly_cash_gross_inflow).every(v => v === 0)) {
+      const gross = {};
+      months.forEach(m => {
+        gross[m] = (normalized.monthly_cash_recurring_inflow?.[m] || 0) + 
+                   (normalized.monthly_cash_one_time_inflow?.[m] || 0) + 
+                   (normalized.monthly_cash_passthrough_inflow?.[m] || 0);
+      });
+      normalized.monthly_cash_gross_inflow = gross;
+    } else {
+      normalized.monthly_cash_gross_inflow = getFirst(
+        ['monthly_cash_gross_inflow','monthly_cash_total_inflow','monthly_cash_inflow_totals'],
+        emptyMonthMap
+      );
+    }
     // Cashflow outflows
     normalized.monthly_cash_outflow_items = getFirst(['monthly_cash_outflow_items'], []);
     normalized.monthly_cash_outflow_totals = getFirst(['monthly_cash_outflow_totals'], emptyMonthMap);
@@ -806,7 +934,12 @@ const prevPathnameRef = useRef(location.pathname);
   useEffect(() => {
     if (!lob || lob === TOTAL_LOB) return;
     // If we already have combos or FY set, assume we already restored.
-    if (fiscalYear || combos.length > 0) return;
+    // BUT: Don't skip if we're on the main page and just returned from Fresh Volumes
+    // (the restoration effect will handle that case)
+    if (fiscalYear || combos.length > 0) {
+      console.log('Skipping initial restore - already have data:', { fiscalYear, combosCount: combos.length });
+      return;
+    }
 
     const restoreFromDraft = () => {
       try {
@@ -875,79 +1008,126 @@ const prevPathnameRef = useRef(location.pathname);
     const currentPath = location.pathname;
     const prevPath = prevPathnameRef.current;
     
-    // Only reload if we just navigated FROM /fresh-volumes TO /
-    const justReturnedFromFreshVolumes = prevPath === '/fresh-volumes' && currentPath === '/';
+    // Check if we're returning from Fresh Volumes using sessionStorage flag
+    // This is more reliable than ref tracking
+    const wasNavigatingToFreshVolumes = sessionStorage.getItem('navigatingToFreshVolumes') === 'true';
+    const isReturningFromFreshVolumes = sessionStorage.getItem('returningFromFreshVolumes') === 'true';
+    const justReturnedFromFreshVolumes = currentPath === '/' && (wasNavigatingToFreshVolumes || isReturningFromFreshVolumes);
+    
+    console.log('Navigation check:', { prevPath, currentPath, wasNavigatingToFreshVolumes, justReturnedFromFreshVolumes, currentLob: localStorage.getItem('currentLob') });
     
     if (justReturnedFromFreshVolumes) {
-      const reloadCurrentLob = async () => {
-        // Always get LOB from localStorage first (most reliable source)
-        const savedLob = localStorage.getItem('currentLob');
+      // Clear the flags since we've detected the return
+      sessionStorage.removeItem('navigatingToFreshVolumes');
+      sessionStorage.removeItem('returningFromFreshVolumes');
+      // IMMEDIATELY restore from localStorage (synchronous, no delay)
+      const savedLob = localStorage.getItem('currentLob');
+      
+      if (savedLob) {
+        console.log('Restoring LOB after returning from Fresh Volumes:', savedLob);
         
-        if (savedLob) {
-          console.log('Restoring LOB after returning from Fresh Volumes:', savedLob);
-          
-          // IMMEDIATELY restore LOB and step - don't wait for data load
-          // This ensures the LOB is always visible even if data load fails
-          setLob(savedLob);
-          // Always set step to 3 if we have a LOB (user was working on it)
-          setStep(3);
-          
-          // Then try to load the latest data
+        // IMMEDIATELY restore LOB and step - synchronous, no async delay
+        setLob(savedLob);
+        setStep(3);
+        
+        // Try to restore draft immediately (synchronous)
+        try {
+          const raw = localStorage.getItem(`lobDraft:${savedLob}`);
+          if (raw) {
+            const draft = JSON.parse(raw);
+            if (draft) {
+              if (draft.fiscal_year) {
+                setFiscalYear(draft.fiscal_year);
+                setPriorYears(derivePriorYears(draft.fiscal_year));
+                setFiscalYearInput(draft.fiscal_year);
+              }
+              if (draft.combos && draft.combos.length > 0) {
+                setCombos(draft.combos);
+                console.log('Restored combos from draft:', draft.combos.length);
+              }
+              if (draft.rates && Object.keys(draft.rates).length > 0) {
+                setRates(draft.rates);
+                console.log('Restored rates from draft:', Object.keys(draft.rates).length);
+              }
+              if (draft.formula_recurring) setFormulaRecurring(draft.formula_recurring);
+              if (draft.formula_one_time) setFormulaOneTime(draft.formula_one_time);
+              if (typeof draft.include_fresh !== 'undefined') setIncludeFresh(draft.include_fresh);
+              if (draft.opex_items && draft.opex_items.length > 0) setOpexItems(draft.opex_items);
+              if (draft.opex_rates && Object.keys(draft.opex_rates).length > 0) setOpexRates(draft.opex_rates);
+              if (draft.capex_items && draft.capex_items.length > 0) setCapexItems(draft.capex_items);
+              if (draft.capex_rates && Object.keys(draft.capex_rates).length > 0) setCapexRates(draft.capex_rates);
+              if (draft.existing_opex_overrides) setExistingOpexOverrides(draft.existing_opex_overrides);
+              if (draft.existing_capex_overrides) setExistingCapexOverrides(draft.existing_capex_overrides);
+              if (typeof draft.provision_pct !== 'undefined') setProvisionPct(draft.provision_pct);
+              if (typeof draft.customer_penalty_pct !== 'undefined') setCustomerPenaltyPct(draft.customer_penalty_pct);
+              if (typeof draft.vendor_penalty_pct !== 'undefined') setVendorPenaltyPct(draft.vendor_penalty_pct);
+              console.log('Restored from draft for LOB:', savedLob);
+            }
+          }
+        } catch (e) {
+          console.warn('Failed to restore draft for LOB:', savedLob, e);
+        }
+        
+        // Then try to load the latest data from backend (async, but draft is already restored)
+        const reloadCurrentLob = async () => {
           try {
             const loaded = await loadLobData(savedLob);
-            console.log('Loaded LOB data:', loaded ? 'Success' : 'Empty');
+            console.log('Loaded LOB data from backend:', loaded ? 'Success' : 'Empty', loaded);
             
-          if (loaded) {
-            // restore fields defensively, preserving current state where appropriate
-            if (loaded.fiscal_year) { 
-              setFiscalYear(loaded.fiscal_year); 
-              setPriorYears(derivePriorYears(loaded.fiscal_year)); 
+            if (loaded) {
+              console.log('Backend data structure:', {
+                hasFiscalYear: !!loaded.fiscal_year,
+                combosCount: loaded.combos?.length || 0,
+                ratesCount: Object.keys(loaded.rates || {}).length,
+                hasOpexItems: !!loaded.opex_items,
+                hasCapexItems: !!loaded.capex_items
+              });
+              // restore fields defensively, preserving current state where appropriate
+              if (loaded.fiscal_year) { 
+                setFiscalYear(loaded.fiscal_year); 
+                setPriorYears(derivePriorYears(loaded.fiscal_year)); 
                 setFiscalYearInput(loaded.fiscal_year);
               }
               if (loaded.combos && loaded.combos.length > 0) {
                 setCombos(loaded.combos);
-                console.log('Restored combos:', loaded.combos.length);
+                console.log('Restored combos from backend:', loaded.combos.length);
               }
               if (loaded.rates && Object.keys(loaded.rates).length > 0) {
                 setRates(loaded.rates);
-                console.log('Restored rates:', Object.keys(loaded.rates).length);
+                console.log('Restored rates from backend:', Object.keys(loaded.rates).length);
               }
-            if (loaded.formula_recurring) setFormulaRecurring(loaded.formula_recurring);
-            if (loaded.formula_one_time) setFormulaOneTime(loaded.formula_one_time);
-            if (typeof loaded.include_fresh !== 'undefined') setIncludeFresh(loaded.include_fresh);
+              if (loaded.formula_recurring) setFormulaRecurring(loaded.formula_recurring);
+              if (loaded.formula_one_time) setFormulaOneTime(loaded.formula_one_time);
+              if (typeof loaded.include_fresh !== 'undefined') setIncludeFresh(loaded.include_fresh);
               if (loaded.opex_items && loaded.opex_items.length > 0) setOpexItems(loaded.opex_items);
               if (loaded.opex_rates && Object.keys(loaded.opex_rates).length > 0) setOpexRates(loaded.opex_rates);
               if (loaded.capex_items && loaded.capex_items.length > 0) setCapexItems(loaded.capex_items);
               if (loaded.capex_rates && Object.keys(loaded.capex_rates).length > 0) setCapexRates(loaded.capex_rates);
-            if (loaded.existing_opex_overrides) setExistingOpexOverrides(loaded.existing_opex_overrides);
-            if (loaded.existing_capex_overrides) setExistingCapexOverrides(loaded.existing_capex_overrides);
-            if (typeof loaded.provision_pct !== 'undefined') setProvisionPct(loaded.provision_pct);
-            if (typeof loaded.customer_penalty_pct !== 'undefined') setCustomerPenaltyPct(loaded.customer_penalty_pct);
-            if (typeof loaded.vendor_penalty_pct !== 'undefined') setVendorPenaltyPct(loaded.vendor_penalty_pct);
+              if (loaded.existing_opex_overrides) setExistingOpexOverrides(loaded.existing_opex_overrides);
+              if (loaded.existing_capex_overrides) setExistingCapexOverrides(loaded.existing_capex_overrides);
+              if (typeof loaded.provision_pct !== 'undefined') setProvisionPct(loaded.provision_pct);
+              if (typeof loaded.customer_penalty_pct !== 'undefined') setCustomerPenaltyPct(loaded.customer_penalty_pct);
+              if (typeof loaded.vendor_penalty_pct !== 'undefined') setVendorPenaltyPct(loaded.vendor_penalty_pct);
               // Ensure step is 3 to show the rates section (which contains Calculate Revenue button)
-            setStep(3);
-            // Clear revenueResult to force recalculation with new data
-            setRevenueResult(null);
-            } else {
-              console.warn('No data found for LOB:', savedLob);
+              setStep(3);
+              // Clear revenueResult to force recalculation with new data
+              setRevenueResult(null);
+            }
+          } catch (err) {
+            console.error('Failed to reload LOB data from backend:', err);
+            // Draft is already restored, so user can continue working
           }
-            // If no data found, that's OK - user might be starting fresh
-            // LOB and step are already set above
-        } catch (err) {
-          console.error('Failed to reload LOB data:', err);
-            // On error, LOB and step are already set above, so user can continue working
-          }
-        } else {
-          console.warn('No saved LOB found in localStorage');
-        }
-      };
-      
-      // Small delay to ensure navigation is complete and save operations finish
-      const timeoutId = setTimeout(reloadCurrentLob, 300);
-      return () => clearTimeout(timeoutId);
+        };
+        
+        // Small delay to ensure navigation is complete and save operations finish
+        setTimeout(reloadCurrentLob, 100);
+      } else {
+        console.warn('No saved LOB found in localStorage');
+      }
     }
     
-    // Update the ref for next time
+    // ALWAYS update the ref AFTER processing (so next navigation has correct prevPath)
+    // This must happen at the end, after we've checked for navigation
     prevPathnameRef.current = currentPath;
   }, [location.pathname]);
   
@@ -955,10 +1135,47 @@ const prevPathnameRef = useRef(location.pathname);
   // This only runs on initial mount, not when returning from other pages
   useEffect(() => {
     // Only load if we're on the main page and LOB is not set
-    if (location.pathname === '/' && !lob) {
+    // AND we're not just returning from Fresh Volumes (that's handled by the navigation effect)
+    const isReturningFromFreshVolumes = prevPathnameRef.current === '/fresh-volumes' && location.pathname === '/';
+    if (location.pathname === '/' && !lob && !isReturningFromFreshVolumes) {
       const saved = localStorage.getItem('currentLob');
       if (saved) {
         const loadSavedLob = async () => {
+          const tryDraft = () => {
+            try {
+              const raw = localStorage.getItem(`lobDraft:${saved}`);
+              if (!raw) return false;
+              const draft = JSON.parse(raw);
+              if (!draft) return false;
+              setLob(saved);
+              if (draft.fiscal_year) { 
+                setFiscalYear(draft.fiscal_year); 
+                setPriorYears(derivePriorYears(draft.fiscal_year)); 
+                setFiscalYearInput(draft.fiscal_year);
+              }
+              if (draft.combos) setCombos(draft.combos);
+              if (draft.rates) setRates(draft.rates);
+              if (draft.formula_recurring) setFormulaRecurring(draft.formula_recurring);
+              if (draft.formula_one_time) setFormulaOneTime(draft.formula_one_time);
+              if (typeof draft.include_fresh !== 'undefined') setIncludeFresh(draft.include_fresh);
+              if (draft.opex_items) setOpexItems(draft.opex_items);
+              if (draft.opex_rates) setOpexRates(draft.opex_rates);
+              if (draft.capex_items) setCapexItems(draft.capex_items);
+              if (draft.capex_rates) setCapexRates(draft.capex_rates);
+              if (draft.existing_opex_overrides) setExistingOpexOverrides(draft.existing_opex_overrides);
+              if (draft.existing_capex_overrides) setExistingCapexOverrides(draft.existing_capex_overrides);
+              if (typeof draft.provision_pct !== 'undefined') setProvisionPct(draft.provision_pct);
+              if (typeof draft.customer_penalty_pct !== 'undefined') setCustomerPenaltyPct(draft.customer_penalty_pct);
+              if (typeof draft.vendor_penalty_pct !== 'undefined') setVendorPenaltyPct(draft.vendor_penalty_pct);
+              // Set step to 3 to show the rates section (which contains Calculate Revenue button)
+              setStep(3);
+              console.log('Restored initial mount from draft for LOB:', saved);
+              return true;
+            } catch (_) {
+              return false;
+            }
+          };
+
           try {
             const loaded = await loadLobData(saved);
             if (loaded) {
@@ -986,14 +1203,18 @@ const prevPathnameRef = useRef(location.pathname);
               setStep(3);
             } else {
               // If no data, at least set the LOB
+              if (!tryDraft()) {
+                setLob(saved);
+                setStep(2);
+              }
+            }
+          } catch (err) {
+            console.error('Failed to load saved LOB:', err, 'using draft if available');
+            if (!tryDraft()) {
+              // On error, at least set the LOB
               setLob(saved);
               setStep(2);
             }
-          } catch (err) {
-            console.error('Failed to load saved LOB:', err);
-            // On error, at least set the LOB
-            setLob(saved);
-            setStep(2);
           }
         };
         loadSavedLob();
@@ -1392,13 +1613,69 @@ const prevPathnameRef = useRef(location.pathname);
           if (!revRaw) {
             throw new Error('Empty response from server');
           }
+          // Debug: Check top-level revenue fields in raw response
+          console.log('Raw response top-level revenue fields:', {
+            has_monthly_totals: !!revRaw.monthly_totals,
+            has_monthly_one_time_totals: !!revRaw.monthly_one_time_totals,
+            has_monthly_recurring_totals: !!revRaw.monthly_recurring_totals,
+            monthly_totals_sample: revRaw.monthly_totals ? Object.entries(revRaw.monthly_totals).slice(0, 3) : null,
+            monthly_one_time_totals_sample: revRaw.monthly_one_time_totals ? Object.entries(revRaw.monthly_one_time_totals).slice(0, 3) : null,
+            monthly_recurring_totals_sample: revRaw.monthly_recurring_totals ? Object.entries(revRaw.monthly_recurring_totals).slice(0, 3) : null
+          });
           // Validate response structure
+          // Normalize only for cashflow (which needs aggregation from rows), but use raw response for revenue totals
           const rev = normalizeRevenueResponse(revRaw);
+          // Override revenue totals with raw response if they exist (backend should provide them correctly)
+          if (revRaw.monthly_one_time_totals) {
+            rev.monthly_one_time_totals = revRaw.monthly_one_time_totals;
+          }
+          if (revRaw.monthly_recurring_totals) {
+            rev.monthly_recurring_totals = revRaw.monthly_recurring_totals;
+          }
+          if (revRaw.monthly_totals) {
+            rev.monthly_totals = revRaw.monthly_totals;
+          }
           if (!rev.rows && !rev.monthly_totals) {
             console.warn('Unexpected response structure:', revRaw);
             throw new Error('Invalid response format from server. Expected rows or monthly_totals.');
           }
           console.log('Setting revenueResult, rows count:', rev.rows?.length || 0, 'has monthly_totals:', !!rev.monthly_totals);
+          
+          // Debug: Show what's in the first row to understand the structure
+          if (rev.rows && rev.rows.length > 0) {
+            const firstRow = rev.rows[0];
+            console.log('Sample row structure:', {
+              dimensions: firstRow.dimensions,
+              has_monthly_revenue: !!firstRow.monthly_revenue,
+              has_monthly_recurring_revenue: !!firstRow.monthly_recurring_revenue,
+              has_monthly_one_time_revenue: !!firstRow.monthly_one_time_revenue,
+              has_monthly_cashflow_recurring: !!firstRow.monthly_cashflow_recurring,
+              revenue_keys: Object.keys(firstRow).filter(k => k.includes('revenue') || k.includes('cashflow'))
+            });
+            if (firstRow.monthly_revenue) {
+              console.log('monthly_revenue sample:', Object.entries(firstRow.monthly_revenue).slice(0, 3));
+            }
+            if (firstRow.monthly_recurring_revenue) {
+              console.log('monthly_recurring_revenue sample:', Object.entries(firstRow.monthly_recurring_revenue).slice(0, 3));
+            }
+            if (firstRow.monthly_one_time_revenue) {
+              console.log('monthly_one_time_revenue sample:', Object.entries(firstRow.monthly_one_time_revenue).slice(0, 3));
+            }
+            if (firstRow.monthly_cashflow_recurring) {
+              console.log('monthly_cashflow_recurring sample:', Object.entries(firstRow.monthly_cashflow_recurring).slice(0, 3));
+            }
+          }
+          
+          console.log('Normalized revenue data:', {
+            monthly_one_time_totals: rev.monthly_one_time_totals,
+            monthly_recurring_totals: rev.monthly_recurring_totals,
+            monthly_totals: rev.monthly_totals,
+            monthly_cash_recurring_inflow: rev.monthly_cash_recurring_inflow,
+            monthly_cash_one_time_inflow: rev.monthly_cash_one_time_inflow,
+            monthly_cash_gross_inflow: rev.monthly_cash_gross_inflow,
+            opex_items_count: rev.opex_items?.length || 0,
+            monthly_opex_totals: rev.monthly_opex_totals
+          });
           setRevenueResult(rev);
           // Show success message
           const rowCount = rev.rows?.length || 0;
@@ -2179,11 +2456,14 @@ const prevPathnameRef = useRef(location.pathname);
       return n < 0 ? `(${Math.abs(n).toFixed(1)})` : n.toFixed(1);
     };
 
+    // Normalize the revenue result to ensure consistent field names
+    const normalized = normalizeRevenueResponse(revenueResult);
+
     // ---- P&L computed (₹) ----
-    const oneTime = revenueResult.monthly_one_time_totals || {};
-    const recurring = revenueResult.monthly_recurring_totals || {};
+    const oneTime = normalized.monthly_one_time_totals || {};
+    const recurring = normalized.monthly_recurring_totals || {};
     const passthrough = {}; // placeholder zeros unless backend returns it later
-    const opexItemsRes = revenueResult.opex_items || [];
+    const opexItemsRes = mergeNamedMonthlyItems(months, normalized.opex_items || []);
     const directOpexTotals = {};
     months.forEach(m=> { directOpexTotals[m] = opexItemsRes.reduce((a,it)=> a + (it.monthly?.[m] || 0), 0); });
     const gross = {}; const provDD = {}; const net = {}; const operMargin = {};
@@ -2202,11 +2482,12 @@ const prevPathnameRef = useRef(location.pathname);
     });
 
     // ---- Cashflow computed (Millions) ----
-    const cashRec = revenueResult.monthly_cash_recurring_inflow || {};
-    const cashOne = revenueResult.monthly_cash_one_time_inflow || {};
-    const cashPass = revenueResult.monthly_cash_passthrough_inflow || {};
-    const cashGross = revenueResult.monthly_cash_gross_inflow || {};
-    const plGrossRaw = revenueResult.monthly_totals || {}; // ₹
+    // Ensure we're using normalized data
+    const cashRec = normalized.monthly_cash_recurring_inflow || {};
+    const cashOne = normalized.monthly_cash_one_time_inflow || {};
+    const cashPass = normalized.monthly_cash_passthrough_inflow || {};
+    const cashGross = normalized.monthly_cash_gross_inflow || {};
+    const plGrossRaw = normalized.monthly_totals || {}; // ₹
     const plGrossMillions = {}; months.forEach(m => { plGrossMillions[m] = (plGrossRaw[m] || 0) / 1_000_000; });
     const cfProv = {}; const cfNetInflow = {};
     months.forEach(m => {
@@ -2214,8 +2495,8 @@ const prevPathnameRef = useRef(location.pathname);
       cfProv[m] = base * (provisionPct / 100);
       cfNetInflow[m] = (cashGross[m] || 0) - cfProv[m];
     });
-    const itemOutList = revenueResult.monthly_cash_outflow_items || [];
-    const outflowTotals = revenueResult.monthly_cash_outflow_totals || {};
+    const itemOutList = normalized.monthly_cash_outflow_items || [];
+    const outflowTotals = normalized.monthly_cash_outflow_totals || {};
     const cfNetOperating = {}; const cfPenBase = {}; const cfCustPen = {}; const cfVendPen = {}; const cfTotPen = {}; const cfNetPost = {};
     months.forEach(m => {
       cfNetOperating[m] = (cfNetInflow[m] || 0) - (outflowTotals[m] || 0);
@@ -2292,8 +2573,8 @@ const prevPathnameRef = useRef(location.pathname);
               {months.map(m=> (
                 <tr key={m}>
                   <td>{m}</td>
-                  <td className="num-cell">{formatMillion((revenueResult.monthly_one_time_totals||{})[m]||0)}</td>
-                  <td className="num-cell">{formatMillion((revenueResult.monthly_recurring_totals||{})[m]||0)}</td>
+                  <td className="num-cell">{formatMillion((normalized.monthly_one_time_totals||{})[m]||0)}</td>
+                  <td className="num-cell">{formatMillion((normalized.monthly_recurring_totals||{})[m]||0)}</td>
                   <td className="num-cell">{formatMillion((revenueResult.monthly_totals||{})[m]||0)}</td>
                 </tr>
               ))}
@@ -2301,8 +2582,8 @@ const prevPathnameRef = useRef(location.pathname);
             <tfoot>
               <tr>
                 <td><b>{fiscalYear || 'Year Total'}</b></td>
-                <td className="num-cell">{formatMillion(sumObj(revenueResult.monthly_one_time_totals||{}))}</td>
-                <td className="num-cell">{formatMillion(sumObj(revenueResult.monthly_recurring_totals||{}))}</td>
+                <td className="num-cell">{formatMillion(sumObj(normalized.monthly_one_time_totals||{}))}</td>
+                <td className="num-cell">{formatMillion(sumObj(normalized.monthly_recurring_totals||{}))}</td>
                 <td className="num-cell">{formatMillion(revenueResult.total_revenue||0)}</td>
               </tr>
             </tfoot>
