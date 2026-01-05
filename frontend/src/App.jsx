@@ -2856,12 +2856,28 @@ export default function App() {
       
       const result = await response.json();
       let message = result.message || `Successfully saved ${result.saved_count || result.saved.length} LOB(s)!`;
+      
+      // Show detailed status
+      if(result.saved_pg_count !== undefined){
+        if(result.saved_pg_count === result.saved_count){
+          // All saved to PostgreSQL
+          message = `✅ Successfully saved ${result.saved_pg_count} LOB(s) to PostgreSQL database!`;
+        } else if(result.saved_pg_count > 0){
+          // Partial success
+          message = `⚠️ Partially saved: ${result.saved_pg_count} of ${result.saved_count} LOB(s) saved to PostgreSQL database.\n\n${result.saved_count - result.saved_pg_count} LOB(s) saved to local cache only due to database errors.`;
+        } else {
+          // None saved to PostgreSQL
+          message = `❌ Failed to save to PostgreSQL database. ${result.saved_count} LOB(s) saved to local cache (SQLite) only.`;
+        }
+      }
+      
       if(result.pg_errors && result.pg_errors.length > 0){
-        message += '\n\n' + (result.pg_errors.length === 1 ? result.pg_errors[0] : 'PostgreSQL save failed. Data saved to local storage only.');
-        message += '\n\nTo enable PostgreSQL, please:';
-        message += '\n1. Create a .env file in the project root';
+        message += '\n\n' + (result.pg_errors.length === 1 ? result.pg_errors[0] : 'PostgreSQL errors occurred.');
+        message += '\n\nTo fix PostgreSQL connection:';
+        message += '\n1. Create a .env file in the backend directory';
         message += '\n2. Add: DB_PASSWORD=your_postgres_password';
-        message += '\n3. Restart the backend server';
+        message += '\n3. Ensure PostgreSQL is running';
+        message += '\n4. Restart the backend server';
       }
       alert(message);
     } catch(err) {
@@ -2883,6 +2899,29 @@ export default function App() {
             <span className="status-chip status-chip--ok">Backend ok</span>
           )}
           <button className="header-button" onClick={handleSaveAllToDatabase}>Save All to Database</button>
+          <button className="header-button" onClick={async () => {
+            try {
+              const response = await fetch('/api/lob/list');
+              if (!response.ok) throw new Error('Failed to fetch LOB list');
+              const result = await response.json();
+              let message = `📊 Database Verification:\n\n`;
+              message += `Found ${result.count} LOB snapshot(s) in PostgreSQL:\n\n`;
+              result.lobs.forEach(lob => {
+                message += `• ${lob.lob} (${lob.fiscal_year || 'N/A'})\n`;
+                message += `  Updated: ${lob.updated_at || 'N/A'}\n`;
+                message += `  Size: ${(lob.data_size / 1024).toFixed(2)} KB\n\n`;
+              });
+              if (result.count === 0) {
+                message += '⚠️ No data found in PostgreSQL. Data may only be in SQLite (local cache).';
+              } else {
+                message += '✅ Data is successfully saved in PostgreSQL database!';
+              }
+              alert(message);
+            } catch (err) {
+              alert('Failed to verify database: ' + (err.message || err));
+              console.error(err);
+            }
+          }}>Verify Database</button>
           <button className="header-button" onClick={handleFreshVolumesClick}>Fresh Monthly Volumes</button>
           <button className="header-button" onClick={async()=>{
           try{
@@ -2912,9 +2951,107 @@ export default function App() {
                   window.XLSX.utils.book_append_sheet(wb, ws, lob.substring(0,31));
                   continue;
                 }
-                const payload = { lob, fiscal_year: defaultFiscal, volumes, rates };
-                // Request revenue calculation from backend (returns full P&L structure)
-                const rev = await calculateRevenue(lob, payload);
+                
+                // Use saved revenue result if available (from previous calculation)
+                let rev = null;
+                if(saved && saved.revenue_result){
+                  rev = saved.revenue_result;
+                  console.log(`Using saved revenue result for ${lob}`);
+                } else {
+                  // Build full payload matching the structure used in runRevenueCalc
+                  const opexItems = (saved && saved.opex_items) || [];
+                  const capexItems = (saved && saved.capex_items) || [];
+                  const opexRates = (saved && saved.opex_rates) || {};
+                  const capexRates = (saved && saved.capex_rates) || {};
+                  
+                  // Convert rates object to array format if needed
+                  let ratesArray = rates;
+                  if(!Array.isArray(rates) && typeof rates === 'object'){
+                    ratesArray = Object.entries(rates).map(([key, rateObj]) => {
+                      const dims = key.split('|').reduce((acc, part) => {
+                        const [k, v] = part.split('=');
+                        if(k && v) acc[k] = v;
+                        return acc;
+                      }, {});
+                      return {
+                        dimensions: dims,
+                        recurring_rate: rateObj.recurring_rate || 0,
+                        one_time_rate: rateObj.one_time_rate || 0,
+                        existing_recurring_rate: rateObj.existing_recurring_rate || 0,
+                        existing_one_time_rate: rateObj.existing_one_time_rate || 0
+                      };
+                    });
+                  }
+                  
+                  // Convert volumes/combos to proper format
+                  let volumesArray = volumes.map(v => ({
+                    dimensions: v.dimensions || {},
+                    volumes: v.volumes || {},
+                    exit_volumes: v.exit_volumes || {},
+                    included: v.included !== false,
+                    recurring_offset_months: v.recurring_offset_months || 0,
+                    one_time_offset_months: v.one_time_offset_months || 0,
+                    cashflow_recurring_offset_months: v.cashflow_recurring_offset_months || 0,
+                    cashflow_one_time_offset_months: v.cashflow_one_time_offset_months || 0
+                  }));
+                  
+                  // Build opex and capex rates arrays
+                  const opexRatesArray = [];
+                  const capexRatesArray = [];
+                  
+                  if(Array.isArray(volumesArray) && volumesArray.length > 0){
+                    volumesArray.forEach(v => {
+                      const key = Object.values(v.dimensions || {}).join('|');
+                      const opexRateMap = opexRates[key] || {};
+                      const capexRateMap = capexRates[key] || {};
+                      
+                      opexItems.forEach(item => {
+                        const itemRates = opexRateMap[item.name || item] || {existing_rate: 0, fresh_rate: 0};
+                        opexRatesArray.push({
+                          dimensions: v.dimensions,
+                          item: item.name || item,
+                          existing_rate: itemRates.existing_rate || 0,
+                          fresh_rate: itemRates.fresh_rate || 0
+                        });
+                      });
+                      
+                      capexItems.forEach(item => {
+                        const itemRates = capexRateMap[item.name || item] || {existing_rate: 0, fresh_rate: 0};
+                        capexRatesArray.push({
+                          dimensions: v.dimensions,
+                          item: item.name || item,
+                          existing_rate: itemRates.existing_rate || 0,
+                          fresh_rate: itemRates.fresh_rate || 0
+                        });
+                      });
+                    });
+                  }
+                  
+                  const payload = {
+                    lob,
+                    fiscal_year: defaultFiscal,
+                    volumes: volumesArray,
+                    rates: ratesArray,
+                    formula_recurring: saved.formula_recurring || null,
+                    formula_one_time: saved.formula_one_time || null,
+                    base_exit_year: saved.base_exit_year || null,
+                    include_fresh_volumes: saved.include_fresh !== false,
+                    opex_items: opexItems,
+                    opex_rates: opexRatesArray,
+                    capex_items: capexItems,
+                    capex_rates: capexRatesArray
+                  };
+                  
+                  // Request revenue calculation from backend (returns full P&L structure)
+                  try {
+                    rev = await calculateRevenue(lob, payload);
+                  } catch(calcErr) {
+                    console.error(`Failed to calculate revenue for ${lob}:`, calcErr);
+                    const ws = window.XLSX.utils.aoa_to_sheet([['Error calculating revenue for', lob, calcErr.message || String(calcErr)]]);
+                    window.XLSX.utils.book_append_sheet(wb, ws, lob.substring(0,31));
+                    continue;
+                  }
+                }
                 // Build a simple 2D array for P&L summary similar to UI table
                 const months = rev.months || ['Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec','Jan','Feb','Mar'];
                 const header = ['Line Item (₹ in Millions)', ...months, rev.fiscal_year || 'Year Total'];
@@ -2942,7 +3079,8 @@ export default function App() {
                 window.XLSX.utils.book_append_sheet(wb, ws, lob.substring(0,31));
               }catch(errL){
                 console.error('Failed to build sheet for', lob, errL);
-                const ws = window.XLSX.utils.aoa_to_sheet([['Error building sheet for', lob, String(errL)]]);
+                const errorMsg = errL?.message || errL?.toString() || String(errL);
+                const ws = window.XLSX.utils.aoa_to_sheet([['Error building sheet for', lob, errorMsg]]);
                 window.XLSX.utils.book_append_sheet(wb, ws, lob.substring(0,31));
               }
             }

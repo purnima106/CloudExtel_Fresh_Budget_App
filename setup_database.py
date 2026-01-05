@@ -18,11 +18,17 @@ from pathlib import Path
 import psycopg2
 from dotenv import load_dotenv
 
-load_dotenv()
+# Load .env from project root
+root_env = Path(__file__).parent / '.env'
+load_dotenv(dotenv_path=root_env)
+# Also try loading from backend/.env if it exists
+backend_env = Path(__file__).parent / 'backend' / '.env'
+if backend_env.exists():
+    load_dotenv(dotenv_path=backend_env, override=False)
 
 DB_HOST = os.getenv("DB_HOST", "localhost")
 DB_PORT = os.getenv("DB_PORT", "5432")
-DB_NAME = os.getenv("DB_NAME", "budget_working")
+DB_NAME = os.getenv("DB_NAME", "ce_fresh_budget")
 DB_USER = os.getenv("DB_USER", "postgres")
 DB_PASSWORD = os.getenv("DB_PASSWORD")
 

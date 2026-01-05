@@ -30,7 +30,7 @@ load_dotenv(dotenv_path=env_path)
 # Environment configuration
 DB_HOST = os.getenv("DB_HOST", "localhost")
 DB_PORT = os.getenv("DB_PORT", "5432")
-DB_NAME = os.getenv("DB_NAME", "budget_working")
+DB_NAME = os.getenv("DB_NAME", "ce_fresh_budget")
 DB_USER = os.getenv("DB_USER", "postgres")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "postgres")
 

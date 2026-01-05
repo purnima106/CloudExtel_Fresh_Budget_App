@@ -30,7 +30,7 @@ DO $$
 DECLARE
     lob TEXT;
     table_name TEXT;
-    lobs TEXT[] := ARRAY['FTTH', 'Small_Cell', 'SDU', 'Dark_Fiber', 'OHFC', 'Active'];
+    lobs TEXT[] := ARRAY['FTTH', 'Small_Cell', 'SDU', 'Dark_Fiber', 'OHFC', 'Active', 'Co_Build'];
 BEGIN
     FOREACH lob IN ARRAY lobs LOOP
         table_name := format('"%s"', lob);

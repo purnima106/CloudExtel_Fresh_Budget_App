@@ -89,9 +89,222 @@ def load_lob_snapshot(lob: str, fiscal_year: str | None = None):
         return None
 
 
+def save_pnl_to_lob_table(conn, lob: str, data: dict):
+    """
+    Save P&L summary data to individual LOB table (e.g., "Small_Cell", "FTTH").
+    Expects data to contain revenue calculation results with P&L line items.
+    """
+    # Map LOB names to table names (handle spaces and special characters)
+    lob_table_map = {
+        'FTTH': 'FTTH',
+        'Small Cell': 'Small_Cell',
+        'SDU': 'SDU',
+        'Dark Fiber': 'Dark_Fiber',
+        'OHFC': 'OHFC',
+        'Active': 'Active',
+        'Co Build': 'Co_Build'
+    }
+    
+    table_name = lob_table_map.get(lob)
+    if not table_name:
+        print(f"No table mapping for LOB: {lob}")
+        return
+    
+    # Check if table exists
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT EXISTS (
+            SELECT FROM information_schema.tables 
+            WHERE table_schema = 'public' 
+            AND table_name = %s
+        )
+    """, (table_name,))
+    if not cur.fetchone()[0]:
+        print(f"Table {table_name} does not exist. Creating it...")
+        # Create the table
+        cur.execute(f"""
+            CREATE TABLE IF NOT EXISTS "{table_name}" (
+                Line_Item VARCHAR(255) PRIMARY KEY,
+                Apr NUMERIC(15,2) DEFAULT 0,
+                May NUMERIC(15,2) DEFAULT 0,
+                Jun NUMERIC(15,2) DEFAULT 0,
+                Jul NUMERIC(15,2) DEFAULT 0,
+                Aug NUMERIC(15,2) DEFAULT 0,
+                Sep NUMERIC(15,2) DEFAULT 0,
+                Oct NUMERIC(15,2) DEFAULT 0,
+                Nov NUMERIC(15,2) DEFAULT 0,
+                Dec NUMERIC(15,2) DEFAULT 0,
+                Jan NUMERIC(15,2) DEFAULT 0,
+                Feb NUMERIC(15,2) DEFAULT 0,
+                Mar NUMERIC(15,2) DEFAULT 0,
+                Year_Total NUMERIC(15,2) DEFAULT 0
+            )
+        """)
+        conn.commit()
+        print(f"Created table {table_name}")
+    
+    # Extract revenue result from data (if it exists)
+    revenue_result = data.get('revenue_result') or data.get('last_calculation')
+    if not revenue_result:
+        # No calculation result yet, skip
+        print(f"DEBUG: No revenue_result found in data for {lob}. Available keys: {list(data.keys())}")
+        return
+    
+    print(f"DEBUG: Saving P&L for {lob} to table {table_name}")
+    print(f"DEBUG: Revenue result keys: {list(revenue_result.keys())[:10]}...")  # First 10 keys
+    
+    # Fiscal months in order
+    fiscal_months = ['Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec', 'Jan', 'Feb', 'Mar']
+    
+    # Extract P&L data from revenue result
+    monthly_one_time = revenue_result.get('monthly_one_time_totals', {})
+    monthly_recurring = revenue_result.get('monthly_recurring_totals', {})
+    monthly_totals = revenue_result.get('monthly_totals', {})
+    opex_items = revenue_result.get('opex_items', [])
+    monthly_opex_totals = revenue_result.get('monthly_opex_totals', {})
+    
+    # Get percentages from data
+    provision_pct = data.get('provision_pct', 0) or 0
+    customer_penalty_pct = data.get('customer_penalty_pct', 0) or 0
+    vendor_penalty_pct = data.get('vendor_penalty_pct', 0) or 0
+    
+    # Calculate P&L line items
+    pnl_rows = []
+    
+    # Revenue items
+    one_time_total = sum(monthly_one_time.get(m, 0) for m in fiscal_months)
+    recurring_total = sum(monthly_recurring.get(m, 0) for m in fiscal_months)
+    gross_total = sum(monthly_totals.get(m, 0) for m in fiscal_months)
+    
+    pnl_rows.append({
+        'line_item': 'One-time Revenue',
+        'values': {m: monthly_one_time.get(m, 0) / 1_000_000 for m in fiscal_months},
+        'total': one_time_total / 1_000_000
+    })
+    
+    pnl_rows.append({
+        'line_item': 'Recurring Revenue',
+        'values': {m: monthly_recurring.get(m, 0) / 1_000_000 for m in fiscal_months},
+        'total': recurring_total / 1_000_000
+    })
+    
+    gross_values = {m: (monthly_one_time.get(m, 0) + monthly_recurring.get(m, 0)) / 1_000_000 for m in fiscal_months}
+    pnl_rows.append({
+        'line_item': 'Gross Revenue',
+        'values': gross_values,
+        'total': gross_total / 1_000_000
+    })
+    
+    # Provision for Doubtful Debts
+    prov_values = {m: max(gross_values.get(m, 0), 0) * (provision_pct / 100) for m in fiscal_months}
+    pnl_rows.append({
+        'line_item': 'Provision for Doubtful Debts',
+        'values': prov_values,
+        'total': sum(prov_values.values())
+    })
+    
+    # Net Revenue
+    net_values = {m: gross_values.get(m, 0) - prov_values.get(m, 0) for m in fiscal_months}
+    pnl_rows.append({
+        'line_item': 'Net Revenue',
+        'values': net_values,
+        'total': sum(net_values.values())
+    })
+    
+    # Direct Opex items
+    for opex_item in opex_items:
+        item_values = {m: (opex_item.get('monthly', {}).get(m, 0) or 0) / 1_000_000 for m in fiscal_months}
+        pnl_rows.append({
+            'line_item': f"Opex: {opex_item.get('name', 'Unknown')}",
+            'values': item_values,
+            'total': sum(item_values.values())
+        })
+    
+    # Total Opex
+    opex_total_values = {m: (monthly_opex_totals.get(m, 0) or 0) / 1_000_000 for m in fiscal_months}
+    pnl_rows.append({
+        'line_item': 'Total Opex',
+        'values': opex_total_values,
+        'total': sum(opex_total_values.values())
+    })
+    
+    # Operating Margin
+    oper_margin_values = {m: net_values.get(m, 0) - opex_total_values.get(m, 0) for m in fiscal_months}
+    pnl_rows.append({
+        'line_item': 'Operating Margin',
+        'values': oper_margin_values,
+        'total': sum(oper_margin_values.values())
+    })
+    
+    # Penalties
+    penalty_base = {m: max(net_values.get(m, 0), 0) for m in fiscal_months}
+    cust_penalty_values = {m: penalty_base.get(m, 0) * (customer_penalty_pct / 100) for m in fiscal_months}
+    vend_penalty_values = {m: penalty_base.get(m, 0) * (vendor_penalty_pct / 100) for m in fiscal_months}
+    total_penalty_values = {m: cust_penalty_values.get(m, 0) + vend_penalty_values.get(m, 0) for m in fiscal_months}
+    
+    pnl_rows.append({
+        'line_item': 'Customer Penalty',
+        'values': cust_penalty_values,
+        'total': sum(cust_penalty_values.values())
+    })
+    
+    pnl_rows.append({
+        'line_item': 'Vendor Penalty',
+        'values': vend_penalty_values,
+        'total': sum(vend_penalty_values.values())
+    })
+    
+    pnl_rows.append({
+        'line_item': 'Total Penalty',
+        'values': total_penalty_values,
+        'total': sum(total_penalty_values.values())
+    })
+    
+    # Operating Margin (Post Penalty)
+    oper_margin_post = {m: oper_margin_values.get(m, 0) - total_penalty_values.get(m, 0) for m in fiscal_months}
+    pnl_rows.append({
+        'line_item': 'Operating Margin (Post Penalty)',
+        'values': oper_margin_post,
+        'total': sum(oper_margin_post.values())
+    })
+    
+    # Upsert each row
+    rows_inserted = 0
+    for row in pnl_rows:
+        cur.execute(f"""
+            INSERT INTO "{table_name}" (Line_Item, Apr, May, Jun, Jul, Aug, Sep, Oct, Nov, Dec, Jan, Feb, Mar, Year_Total)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (Line_Item) 
+            DO UPDATE SET 
+                Apr = EXCLUDED.Apr, May = EXCLUDED.May, Jun = EXCLUDED.Jun,
+                Jul = EXCLUDED.Jul, Aug = EXCLUDED.Aug, Sep = EXCLUDED.Sep,
+                Oct = EXCLUDED.Oct, Nov = EXCLUDED.Nov, Dec = EXCLUDED.Dec,
+                Jan = EXCLUDED.Jan, Feb = EXCLUDED.Feb, Mar = EXCLUDED.Mar,
+                Year_Total = EXCLUDED.Year_Total
+        """, (
+            row['line_item'],
+            row['values'].get('Apr', 0),
+            row['values'].get('May', 0),
+            row['values'].get('Jun', 0),
+            row['values'].get('Jul', 0),
+            row['values'].get('Aug', 0),
+            row['values'].get('Sep', 0),
+            row['values'].get('Oct', 0),
+            row['values'].get('Nov', 0),
+            row['values'].get('Dec', 0),
+            row['values'].get('Jan', 0),
+            row['values'].get('Feb', 0),
+            row['values'].get('Mar', 0),
+            row['total']
+        ))
+        rows_inserted += 1
+    
+    print(f"DEBUG: Inserted/updated {rows_inserted} P&L rows into {table_name} table")
+
 def save_calculation_run(payload: dict, result: dict, lob: str, fiscal_year: str):
     """
     Store each revenue calculation into Postgres for audit/history.
+    Also saves P&L data to individual LOB table.
     """
     try:
         conn = get_db_connection()
@@ -103,6 +316,21 @@ def save_calculation_run(payload: dict, result: dict, lob: str, fiscal_year: str
             ''',
             (lob, fiscal_year, Json(payload), Json(result)),
         )
+        # Also save P&L to individual LOB table
+        try:
+            # Create a data dict with the calculation result and percentages from payload
+            data_dict = {
+                'revenue_result': result,
+                'provision_pct': payload.get('provision_pct', 0) or 0,
+                'customer_penalty_pct': payload.get('customer_penalty_pct', 0) or 0,
+                'vendor_penalty_pct': payload.get('vendor_penalty_pct', 0) or 0
+            }
+            save_pnl_to_lob_table(conn, lob, data_dict)
+            print(f"Successfully saved P&L data to {lob} table")
+        except Exception as pnl_err:
+            import traceback
+            print(f"ERROR: Failed to save P&L to {lob} table: {pnl_err}")
+            traceback.print_exc()
         conn.commit()
     except Exception as exc:
         print(f"Failed to persist calculation run ({lob}/{fiscal_year}): {exc}")
@@ -158,7 +386,8 @@ async def api_save_all_lobs(payload: dict = Body(...)):
     if not lobs_data:
         raise HTTPException(status_code=400, detail='lobs array is required')
     
-    saved = []
+    saved_sqlite = []
+    saved_pg = []
     pg_errors = []
     pg_enabled = True
     
@@ -173,11 +402,11 @@ async def api_save_all_lobs(payload: dict = Body(...)):
         try:
             data_json = json.dumps(data)
             
-            # Always save to SQLite (legacy/local storage)
+            # Always save to SQLite (backup/local cache)
             save_lob_snapshot(lob, fy, data_json)
-            saved.append(lob)
+            saved_sqlite.append(lob)
             
-            # Try to save to PostgreSQL (optional)
+            # Try to save to PostgreSQL (main database)
             if pg_enabled:
                 try:
                     conn = get_db_connection()
@@ -191,8 +420,17 @@ async def api_save_all_lobs(payload: dict = Body(...)):
                         ''',
                         (lob, fy, data_json)
                     )
+                    # Also save P&L data to individual LOB table if revenue calculation exists
+                    try:
+                        print(f"DEBUG: Attempting to save P&L for {lob} from save-all endpoint")
+                        save_pnl_to_lob_table(conn, lob, data)
+                    except Exception as pnl_err:
+                        import traceback
+                        print(f"ERROR: Failed to save P&L to {lob} table: {pnl_err}")
+                        traceback.print_exc()
                     conn.commit()
                     conn.close()
+                    saved_pg.append(lob)
                 except Exception as e:
                     # If first PostgreSQL error, disable for remaining LOBs to avoid spam
                     if len(pg_errors) == 0:
@@ -211,19 +449,141 @@ async def api_save_all_lobs(payload: dict = Body(...)):
             print(f"Critical error saving {lob}: {e}")
     
     # Build response message
-    message = f'Successfully saved {len(saved)} LOB(s) to local storage'
+    if len(saved_pg) == len(saved_sqlite):
+        # All saved to PostgreSQL
+        message = f'Successfully saved {len(saved_pg)} LOB(s) to database (PostgreSQL)'
+    elif len(saved_pg) > 0:
+        # Some saved to PostgreSQL, some failed
+        message = f'Successfully saved {len(saved_pg)} of {len(saved_sqlite)} LOB(s) to database (PostgreSQL). {len(saved_sqlite) - len(saved_pg)} failed.'
+    else:
+        # None saved to PostgreSQL
+        message = f'Saved {len(saved_sqlite)} LOB(s) to local cache (SQLite) only. PostgreSQL save failed.'
+    
     if pg_errors:
         if len(pg_errors) == 1:
-            message += f'. Note: {pg_errors[0]}'
+            message += f'\n\nError: {pg_errors[0]}'
         else:
-            message += f'. Note: PostgreSQL save failed ({len(pg_errors)} errors). Please check your database configuration.'
+            message += f'\n\nPostgreSQL errors: {len(pg_errors)} errors occurred. Please check your database configuration.'
     
     return {
         'message': message,
-        'saved': saved,
-        'saved_count': len(saved),
+        'saved': saved_sqlite,  # All LOBs that were saved (at least to SQLite)
+        'saved_count': len(saved_sqlite),
+        'saved_pg_count': len(saved_pg),
+        'saved_pg': saved_pg,
         'pg_errors': pg_errors if pg_errors else None
     }
+
+@app.get('/api/lob/list')
+async def api_list_lobs():
+    """List all LOBs saved in PostgreSQL database."""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute(
+            '''
+            SELECT lob, fiscal_year, updated_at, 
+                   LENGTH(data) as data_size,
+                   CASE WHEN data LIKE '{%' THEN 'JSON' ELSE 'TEXT' END as data_type
+            FROM lob_snapshots
+            ORDER BY updated_at DESC
+            '''
+        )
+        rows = cur.fetchall()
+        conn.close()
+        
+        # Convert to list of dicts
+        result = []
+        for row in rows:
+            result.append({
+                'lob': row[0],
+                'fiscal_year': row[1],
+                'updated_at': row[2].isoformat() if row[2] else None,
+                'data_size': row[3],
+                'data_type': row[4]
+            })
+        
+        return {
+            'count': len(result),
+            'lobs': result
+        }
+    except Exception as e:
+        print(f"Error listing LOBs: {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f'Failed to list LOBs: {str(e)}')
+
+@app.get('/api/lob/verify/{lob_name}')
+async def api_verify_lob(lob_name: str, fiscal_year: str | None = None):
+    """Verify if a LOB exists in PostgreSQL database and return summary."""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        
+        if fiscal_year:
+            cur.execute(
+                'SELECT lob, fiscal_year, updated_at, LENGTH(data) as data_size FROM lob_snapshots WHERE lob=%s AND fiscal_year=%s',
+                (lob_name, fiscal_year)
+            )
+        else:
+            cur.execute(
+                'SELECT lob, fiscal_year, updated_at, LENGTH(data) as data_size FROM lob_snapshots WHERE lob=%s ORDER BY updated_at DESC LIMIT 1',
+                (lob_name,)
+            )
+        
+        row = cur.fetchone()
+        conn.close()
+        
+        if not row:
+            return {
+                'exists': False,
+                'message': f'LOB "{lob_name}" not found in PostgreSQL database'
+            }
+        
+        # Try to parse data to get summary
+        combos_count = None
+        has_rates = None
+        has_opex = None
+        has_capex = None
+        
+        try:
+            # Reconnect to get data
+            conn2 = get_db_connection()
+            cur2 = conn2.cursor()
+            if fiscal_year:
+                cur2.execute('SELECT data FROM lob_snapshots WHERE lob=%s AND fiscal_year=%s', (lob_name, fiscal_year))
+            else:
+                cur2.execute('SELECT data FROM lob_snapshots WHERE lob=%s ORDER BY updated_at DESC LIMIT 1', (lob_name,))
+            data_row = cur2.fetchone()
+            conn2.close()
+            
+            if data_row:
+                data_obj = json.loads(data_row[0])
+                combos_count = len(data_obj.get('combos', []))
+                has_rates = bool(data_obj.get('rates', {}))
+                has_opex = bool(data_obj.get('opex_items', []))
+                has_capex = bool(data_obj.get('capex_items', []))
+        except Exception as e:
+            print(f"Warning: Could not parse data for summary: {e}")
+        
+        return {
+            'exists': True,
+            'lob': row[0],
+            'fiscal_year': row[1],
+            'updated_at': row[2].isoformat() if row[2] else None,
+            'data_size': row[3],
+            'summary': {
+                'combos_count': combos_count,
+                'has_rates': has_rates,
+                'has_opex': has_opex,
+                'has_capex': has_capex
+            }
+        }
+    except Exception as e:
+        print(f"Error verifying LOB '{lob_name}': {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f'Failed to verify LOB: {str(e)}')
 
 @app.get('/api/lob/get/{lob_name}')
 async def api_load_lob(lob_name: str, fiscal_year: str | None = None):
@@ -1173,7 +1533,47 @@ async def revenue_calculate(payload: RevenueCalcPayload):
     handler = LOB_HANDLERS.get(lob, _revenue_calc_core)
     result = handler(payload)
     try:
+        # Save calculation run (includes P&L save to individual table)
         save_calculation_run(payload.dict(), result.dict(), lob, payload.fiscal_year)
+        
+        # Also update the LOB snapshot to include the revenue result
+        try:
+            # Load existing snapshot
+            existing = load_lob_snapshot(lob, payload.fiscal_year)
+            if existing:
+                import json
+                existing_data = json.loads(existing['data'])
+            else:
+                existing_data = {}
+            
+            # Add revenue result to snapshot
+            existing_data['revenue_result'] = result.dict()
+            existing_data['last_calculation'] = result.dict()  # Also save as last_calculation for compatibility
+            
+            # Save updated snapshot
+            data_json = json.dumps(existing_data)
+            save_lob_snapshot(lob, payload.fiscal_year, data_json)
+            
+            # Also save to PostgreSQL
+            try:
+                conn = get_db_connection()
+                cur = conn.cursor()
+                cur.execute(
+                    '''
+                    INSERT INTO lob_snapshots (lob, fiscal_year, data, updated_at)
+                    VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+                    ON CONFLICT (lob, fiscal_year) 
+                    DO UPDATE SET data = EXCLUDED.data, updated_at = CURRENT_TIMESTAMP
+                    ''',
+                    (lob, payload.fiscal_year, data_json)
+                )
+                conn.commit()
+                conn.close()
+                print(f"DEBUG: Saved revenue result to {lob} snapshot")
+            except Exception as pg_err:
+                print(f"Warning: Failed to save revenue result to PostgreSQL snapshot: {pg_err}")
+        except Exception as snapshot_err:
+            print(f"Warning: Failed to update LOB snapshot with revenue result: {snapshot_err}")
     except Exception as err:
         print(f"Unable to persist calculation run: {err}")
     return result
